@@ -3,6 +3,7 @@ import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { OrbitControls as ThreeOrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { CameraPreset, useGameStore } from '../store/useGameStore';
+import { getGpuProfile } from './gpuProfile';
 import { requestRenderFrame } from './renderScheduler';
 
 const TARGET_CENTER = new THREE.Vector3(0.0, 0.0, 0.11);
@@ -26,7 +27,9 @@ export function CameraRig() {
   // until the user explicitly chooses a camera preset.
   const hasUserOrbitedRef = useRef(false);
   const needsSnapRef = useRef(true);
+  const firstTransitionFrameRef = useRef(true);
   const parallaxOffsetRef = useRef({ x: 0, z: 0 });
+  const allowParallax = getGpuProfile().enableCameraParallax;
 
   useEffect(() => {
     const controls = new ThreeOrbitControls(camera, gl.domElement);
@@ -65,6 +68,7 @@ export function CameraRig() {
   useEffect(() => {
     hasUserOrbitedRef.current = false;
     needsSnapRef.current = true;
+    firstTransitionFrameRef.current = true;
     parallaxOffsetRef.current.x = 0;
     parallaxOffsetRef.current.z = 0;
     requestRenderFrame(700);
@@ -85,7 +89,12 @@ export function CameraRig() {
       return;
     }
 
-    const dt = Math.min(delta, 0.05);
+    // Under frameloop="demand", waking from idle yields a multi-second delta on frame 1;
+    // cap the opening transition frame to a single 60Hz tick (16.67ms) so camera glides never jump.
+    const dt = firstTransitionFrameRef.current
+      ? 1 / 60
+      : Math.min(delta, 0.033);
+    firstTransitionFrameRef.current = false;
     const persp = camera as THREE.PerspectiveCamera;
     const aspect = Math.max(0.5, size.width / Math.max(1, size.height));
     const fovRad = THREE.MathUtils.degToRad(persp.fov || 38);
@@ -108,7 +117,7 @@ export function CameraRig() {
     // attenuated to 0 along top/bottom HUD rails so clicking HUD buttons never skews camera)
     let targetParallaxX = 0;
     let targetParallaxZ = 0;
-    if (parallax > 0 && !needsSnapRef.current && Math.abs(pointer.y) < 0.78) {
+    if (allowParallax && parallax > 0 && !needsSnapRef.current && Math.abs(pointer.y) < 0.78) {
       const yFade = 1 - THREE.MathUtils.smoothstep(Math.abs(pointer.y), 0.54, 0.78);
       const xFade = 1 - THREE.MathUtils.smoothstep(Math.abs(pointer.x), 0.8, 0.98);
       const weight = parallax * yFade * xFade;

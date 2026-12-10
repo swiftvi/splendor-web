@@ -379,18 +379,12 @@ function PurchasedCardVfx({ effect }: { effect: CardPurchaseEffect }) {
     const frontTex = getCardFrontTextureV2(effect.card);
     const pbr = getCardPbrMapsV2(effect.card.tier, effect.card.bonus);
     const fMat = applyCardFrontGemShader(
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         map: frontTex,
         roughnessMap: pbr.roughnessMap,
         metalnessMap: pbr.metalnessMap,
         normalMap: pbr.normalMap,
         normalScale: new THREE.Vector2(1.0, 1.0),
-        clearcoat: 1.0,
-        clearcoatMap: pbr.clearcoatMap,
-        clearcoatRoughness: 0.045,
-        clearcoatNormalMap: pbr.normalMap,
-        clearcoatNormalScale: new THREE.Vector2(1.0, 1.0),
-        ior: 1.5,
         roughness: 1.0,
         metalness: 1.0,
         envMapIntensity: 0.34,
@@ -398,6 +392,7 @@ function PurchasedCardVfx({ effect }: { effect: CardPurchaseEffect }) {
         opacity: 1,
       }),
       effect.card.bonus,
+      pbr.clearcoatMap,
     );
     const gTex = getGlintSweepTexture().clone();
     gTex.needsUpdate = true;

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { TokenColor } from '../../game-core';
 import { requestRenderFrame } from '../renderScheduler';
+import { getGpuProfile } from '../gpuProfile';
 import { onCinzelFontReady } from './fontReady';
 
 export interface ChipPbrMapSet {
@@ -51,13 +52,14 @@ function createCachedTexture(
   };
   paint();
 
+  const gpu = getGpuProfile();
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = options?.colorSpace ?? THREE.SRGBColorSpace;
   tex.minFilter = isColor
     ? THREE.LinearMipmapNearestFilter
     : THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = isColor ? 16 : 4;
+  tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
   if (options?.wrapS) tex.wrapS = options.wrapS;
   if (options?.wrapT) tex.wrapT = options.wrapT;
   tex.needsUpdate = true;
@@ -397,7 +399,7 @@ export function getLuxuryChipRimTexture(color: TokenColor): THREE.CanvasTexture 
       // Subtle tactile porcelain grain
       drawCeramicMicroGrain(ctx, w, h, 3, 0.03, 0.035);
     },
-    { wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping },
+    { wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, scale: 0.5 },
   );
 }
 
@@ -723,7 +725,7 @@ export function getLuxuryChipWellTexture(color: TokenColor): THREE.CanvasTexture
     ao.addColorStop(1, 'rgba(0, 0, 0, 0.62)');
     ctx.fillStyle = ao;
     ctx.fillRect(0, 0, w, h);
-  });
+  }, { scale: getGpuProfile().chipWellScale });
 }
 
 /** Paired non-color PBR maps for the watch-dial sunburst guilloche enamel well */
@@ -1238,7 +1240,7 @@ export function getEmptyChipWellTexture(color: TokenColor): THREE.CanvasTexture 
     rimAO.addColorStop(1, 'rgba(0, 0, 0, 0.72)');
     ctx.fillStyle = rimAO;
     ctx.fillRect(0, 0, w, h);
-  });
+  }, { scale: getGpuProfile().chipWellScale });
 }
 
 interface StackBadgePalette {
@@ -1574,6 +1576,6 @@ export function getTokenStackBadgeTexture(
         ctx.restore();
       }
     },
-    { scale: 2, redrawOnCinzelReady: true },
+    { scale: 1, redrawOnCinzelReady: true },
   );
 }

@@ -1648,8 +1648,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const order: CameraPreset[] = ['top', 'classic', 'dramatic'];
       const cur = get().cameraPreset;
       const next = order[(order.indexOf(cur) + 1) % order.length];
-      soundEngine.playCardTap();
       set({ cameraPreset: next });
+      // Only play click SFX immediately if AudioContext is already initialized;
+      // never stall frame 1 of a camera glide on cold OS AudioContext init (~70-250ms)!
+      if (soundEngine.isContextReady()) {
+        soundEngine.playCardTap();
+      } else {
+        soundEngine.scheduleWarmAfterTransition(780);
+      }
     },
 
     setShowSetupModal: (open, tab) =>

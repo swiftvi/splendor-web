@@ -1607,6 +1607,29 @@ const CAMERA_LABELS = {
   dramatic: '低角',
 };
 
+/** Isolated camera preset button so switching views never re-renders the entire TopBar + side wings */
+function CameraPresetButton() {
+  const cameraPreset = useGameStore((s) => s.cameraPreset);
+  const cycleCameraPreset = useGameStore((s) => s.cycleCameraPreset);
+  return (
+    <button
+      type="button"
+      onClick={cycleCameraPreset}
+      title={`切换视角（当前：${CAMERA_LABELS[cameraPreset]}）`}
+      aria-label={`切换视角，当前${CAMERA_LABELS[cameraPreset]}`}
+      className={`h-8 pl-2.5 pr-3 rounded-full inline-flex items-center gap-1.5 text-[11.5px] font-medium tracking-wide text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer whitespace-nowrap ${TOOLBAR_BUTTON_MOTION}`}
+    >
+      <Compass
+        size={14}
+        strokeWidth={1.65}
+        absoluteStrokeWidth
+        className="shrink-0"
+      />
+      <span className="hidden xl:inline">{CAMERA_LABELS[cameraPreset]}</span>
+    </button>
+  );
+}
+
 export function TopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   const game = useGameStore((s) => s.game);
   const connectionMode = useGameStore((s) => s.connectionMode);
@@ -1623,8 +1646,6 @@ export function TopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   const setLocalPassHandoffEnabled = useGameStore(
     (s) => s.setLocalPassHandoffEnabled,
   );
-  const cameraPreset = useGameStore((s) => s.cameraPreset);
-  const cycleCameraPreset = useGameStore((s) => s.cycleCameraPreset);
   const setShowSetupModal = useGameStore((s) => s.setShowSetupModal);
   const setShowRulesModal = useGameStore((s) => s.setShowRulesModal);
   const inspectPlayer = useGameStore((s) => s.inspectPlayer);
@@ -1823,21 +1844,7 @@ export function TopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
             aria-label="桌面控制"
             className="hud-glass rounded-full p-1 flex items-center gap-0.5 whitespace-nowrap"
           >
-            <button
-              type="button"
-              onClick={cycleCameraPreset}
-              title={`切换视角（当前：${CAMERA_LABELS[cameraPreset]}）`}
-              aria-label={`切换视角，当前${CAMERA_LABELS[cameraPreset]}`}
-              className={`h-8 pl-2.5 pr-3 rounded-full inline-flex items-center gap-1.5 text-[11.5px] font-medium tracking-wide text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer whitespace-nowrap ${TOOLBAR_BUTTON_MOTION}`}
-            >
-              <Compass
-                size={14}
-                strokeWidth={1.65}
-                absoluteStrokeWidth
-                className="shrink-0"
-              />
-              <span className="hidden xl:inline">{CAMERA_LABELS[cameraPreset]}</span>
-            </button>
+            <CameraPresetButton />
 
             <AudioControllerButton />
 

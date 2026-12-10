@@ -8,6 +8,7 @@ import {
   NobleTile,
   TokenColor,
 } from '../../game-core';
+import { getGpuProfile } from '../gpuProfile';
 
 const textureCache = new Map<string, THREE.CanvasTexture>();
 
@@ -48,7 +49,8 @@ function createCachedTexture(
     ? THREE.LinearMipmapNearestFilter
     : THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = isColor ? 16 : 4;
+  const gpu = getGpuProfile();
+  tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
   if (options?.wrapS) tex.wrapS = options.wrapS;
   if (options?.wrapT) tex.wrapT = options.wrapT;
   tex.needsUpdate = true;
@@ -2427,7 +2429,8 @@ export function getCarpetMaterialMaps(
         ? THREE.LinearMipmapNearestFilter
         : THREE.LinearMipmapLinearFilter;
       tex.magFilter = THREE.LinearFilter;
-      tex.anisotropy = isColor ? 16 : 4;
+      const gpu = getGpuProfile();
+  tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
       tex.needsUpdate = true;
       return tex;
     };

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { requestRenderFrame } from '../renderScheduler';
+import { getGpuProfile } from '../gpuProfile';
 
 export interface AntiqueWoodMapSet {
   albedoMap: THREE.Texture;
@@ -99,7 +100,8 @@ export function getAntiqueWoodMaps(): AntiqueWoodMapSet {
       ? THREE.LinearMipmapNearestFilter
       : THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
-    tex.anisotropy = isColor ? 16 : 4;
+    const gpu = getGpuProfile();
+    tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
     if (isAo) {
       tex.channel = 0;
     }
@@ -152,7 +154,8 @@ export function getForgedAntiqueBrassMaps(): ForgedBrassMapSet {
       ? THREE.LinearMipmapNearestFilter
       : THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
-    tex.anisotropy = isColor ? 16 : 4;
+    const gpu = getGpuProfile();
+    tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
     tex.needsUpdate = true;
     return tex;
   };
@@ -1973,15 +1976,16 @@ function drawMicroDiamond(
 export function getRoundedCarpetTrimOverlayTexture(): THREE.CanvasTexture {
   if (cachedRoundedTrimOverlay) return cachedRoundedTrimOverlay;
 
-  // Logical coordinates stay 1210x740 matching the widened 12.22 x 7.48 carpet ratio, rendered at 2x HiDPI
+  // Logical coordinates stay 1210x740 matching the widened 12.22 x 7.48 carpet ratio
+  const gpu = getGpuProfile();
   const w = 1210;
   const h = 740;
-  const scale = 2;
+  const scale = gpu.carpetTrimScale;
   const canvas = document.createElement('canvas');
-  canvas.width = w * scale;
-  canvas.height = h * scale;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
   const ctx = canvas.getContext('2d')!;
-  ctx.scale(scale, scale);
+  ctx.scale(canvas.width / w, canvas.height / h);
 
   ctx.clearRect(0, 0, w, h);
 
@@ -2153,7 +2157,7 @@ export function getRoundedCarpetTrimOverlayTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.minFilter = THREE.LinearMipmapNearestFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = 16;
+  tex.anisotropy = getGpuProfile().defaultAnisotropy;
   tex.needsUpdate = true;
   cachedRoundedTrimOverlay = tex;
   return tex;

@@ -18,6 +18,7 @@ import {
   requestRenderFrame,
 } from './renderScheduler';
 import { TokenBank } from './TokenBank';
+import { computeSafeCanvasDpr, getGpuProfile } from './gpuProfile';
 import { getCarpetMaterialMaps } from './textures/textureFactory';
 import {
   FRAME_BASE_Y,
@@ -43,7 +44,7 @@ import {
  * woven emerald wool, antique walnut grain, oil-painted cards, and faceted gemstones.
  * Fixed optimal overhead chandelier eliminates wasted per-pixel pointermove WebGL redraws.
  */
-function SceneLighting() {
+function SceneLighting({ shadowMapSize }: { shadowMapSize: 1024 | 512 }) {
   return (
     <>
       {/* Industry-standard museum copy-stand 45° anti-glare dual-side directional + soft sky/table rig.
@@ -56,7 +57,7 @@ function SceneLighting() {
         intensity={2.15}
         color="#fff9ef"
         castShadow
-        shadow-mapSize={[1024, 1024]}
+        shadow-mapSize={[shadowMapSize, shadowMapSize]}
         shadow-camera-left={-8.4}
         shadow-camera-right={8.4}
         shadow-camera-top={5.4}
@@ -269,11 +270,10 @@ function LuxuryTable() {
         inspectTarget(null);
       }}
     >
-      {/* Extended warm candlelit Florentine parlor surround surface */}
+      {/* Extended warm candlelit Florentine parlor surround surface (baked drop-shadow aura; no shadow-map lookup) */}
       <mesh
         position={[TABLE_CENTER_X, -0.39, TABLE_CENTER_Z]}
         rotation={[-Math.PI / 2, 0, 0]}
-        receiveShadow
       >
         <planeGeometry args={[38, 28]} />
         <meshStandardMaterial
@@ -373,11 +373,11 @@ function LuxuryTable() {
         />
       </mesh>
 
-      {/* Rounded stitched antique-gold embroidery & recessed Token Bank alcove overlay */}
+      {/* Rounded stitched antique-gold embroidery & recessed Token Bank alcove overlay
+          (carpet directly 0.012u beneath already receives shadows — avoids double shadow sampling!) */}
       <mesh
         position={[TABLE_CENTER_X, 0.0122, TABLE_CENTER_Z]}
         geometry={sharedCarpetTrimGeo}
-        receiveShadow
       >
         <meshStandardMaterial
           map={trimOverlayTex}
@@ -557,12 +557,15 @@ function GalleryEnvironment() {
 }
 
 export function BoardScene() {
+  const gpuProfile = useMemo(() => getGpuProfile(), []);
+  const safeDpr = useMemo(() => computeSafeCanvasDpr(gpuProfile), [gpuProfile]);
+
   return (
     <div className="fixed inset-0 w-full h-full">
       <Canvas
         frameloop="demand"
-        shadows="soft"
-        dpr={[1, 2]}
+        shadows={gpuProfile.shadowMode}
+        dpr={safeDpr}
         camera={{
           fov: 38,
           near: 0.1,
@@ -580,7 +583,7 @@ export function BoardScene() {
         <fog attach="fog" args={['#110d0a', 28, 52]} />
 
         <RenderDemandDriver />
-        <SceneLighting />
+        <SceneLighting shadowMapSize={gpuProfile.shadowMapSize} />
         <PerfTelemetryBridge />
         <GalleryEnvironment />
 

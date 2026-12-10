@@ -26,6 +26,7 @@ import {
   loadArtImage,
 } from './artCatalog';
 import { requestRenderFrame } from '../renderScheduler';
+import { getGpuProfile } from '../gpuProfile';
 import { onCinzelFontReady } from './fontReady';
 
 // ============================================================================
@@ -349,7 +350,7 @@ const v2PbrCache = new Map<string, PbrMapSet>();
  */
 export function applyCrispMapLodBias<T extends THREE.MeshStandardMaterial>(
   mat: T,
-  bias = -0.65,
+  bias = getGpuProfile().mapLodBias,
 ): T {
   const key = `crisp-map-lod-${bias.toFixed(2)}`;
   mat.onBeforeCompile = (shader) => {
@@ -376,30 +377,36 @@ const GEM_LAPIDARY_OPTICS: Record<
 /**
  * Applies crisp mipmap LOD bias across albedo + crystal facet normal maps AND injects a
  * physically grounded, view-dependent multi-facet lapidary sparkle & scintillation pass
- * strictly inside `material.clearcoat > 0.05` (the top-right cut gemstone silhouette only).
- * All 12 board cards share ONE compiled WebGL program (`card-front-gem-lapidary-v1`),
- * leaving card oil paintings, linen paper, and numerals 100% velvety museum-matte.
+ * strictly inside `uGemMaskMap.r > 0.05` (the top-right cut gemstone silhouette only).
+ * Runs on lean `MeshStandardMaterial` (eliminating the heavy `MeshPhysicalMaterial` clearcoat
+ * uber-shader, duplicate normal-map cotangent frames, and double IBL PMREM lookups — a huge
+ * compile & fillrate speedup on Windows AMD/Intel integrated GPUs) while keeping identical
+ * angle-reactive crystal fire. All 12 board cards share ONE compiled WebGL program.
  */
-export function applyCardFrontGemShader<T extends THREE.MeshPhysicalMaterial>(
+export function applyCardFrontGemShader<T extends THREE.MeshStandardMaterial>(
   mat: T,
   bonus: GemColor,
-  bias = -0.65,
+  gemMaskMap: THREE.Texture,
+  bias = getGpuProfile().mapLodBias,
 ): T {
   const optics = GEM_LAPIDARY_OPTICS[bonus];
-  const key = `card-front-gem-lapidary-v1-${bias.toFixed(2)}`;
+  const normalBias = Math.min(-0.15, bias - 0.1);
+  const key = `card-front-gem-lapidary-v2-${bias.toFixed(2)}`;
   const fireTintVec = new THREE.Vector3(...optics.fireTint);
   const paramsVec = new THREE.Vector2(optics.gain, optics.dispersion);
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGemFireTint = { value: fireTintVec };
     shader.uniforms.uGemOptics = { value: paramsVec };
+    shader.uniforms.uGemMaskMap = { value: gemMaskMap };
 
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
 uniform vec3 uGemFireTint;
-uniform vec2 uGemOptics;`,
+uniform vec2 uGemOptics;
+uniform sampler2D uGemMaskMap;`,
       )
       .replace(
         'texture2D( map, vMapUv )',
@@ -407,18 +414,15 @@ uniform vec2 uGemOptics;`,
       )
       .replace(
         'texture2D( normalMap, vNormalMapUv )',
-        'texture2D( normalMap, vNormalMapUv, -0.75 )',
-      )
-      .replace(
-        'texture2D( clearcoatNormalMap, vClearcoatNormalMapUv )',
-        'texture2D( clearcoatNormalMap, vClearcoatNormalMapUv, -0.75 )',
+        `texture2D( normalMap, vNormalMapUv, ${normalBias.toFixed(2)} )`,
       )
       .replace(
         '#include <opaque_fragment>',
-        `#ifdef USE_CLEARCOAT
-  if ( material.clearcoat > 0.05 ) {
-    float gemMask = smoothstep( 0.08, 0.85, material.clearcoat );
-    vec3 gemN = normalize( geometryClearcoatNormal );
+        `#ifdef USE_MAP
+  float gemMaskRaw = texture2D( uGemMaskMap, vMapUv ).r;
+  if ( gemMaskRaw > 0.05 ) {
+    float gemMask = smoothstep( 0.08, 0.85, gemMaskRaw );
+    vec3 gemN = normalize( geometryNormal );
     vec3 gemV = normalize( geometryViewDir );
     vec3 gemRView = reflect( -gemV, gemN );
     // Convert view-space reflection vector cleanly into world-space gallery coordinates
@@ -460,10 +464,10 @@ uniform vec2 uGemOptics;`,
     vec3 flashColor = vec3( 1.0, 0.99, 0.96 ) * prismTint;
     vec3 sheenColor = mix( vec3( 0.92, 0.95, 1.0 ), uGemFireTint, 0.68 );
 
-    // Linear HDR crystal fire before ACES Filmic tone mapping (zero harsh digital clipping!)
+    // Linear HDR crystal fire + subtle crisp glossy glaze inside gemstone silhouette
     outgoingLight += gemMask * uGemOptics.x * gemFresnel * (
-      sheenColor * sheen * 0.44 +
-      flashColor * flash * 1.38
+      sheenColor * sheen * 0.48 +
+      flashColor * flash * 1.44
     );
   }
 #endif
@@ -501,13 +505,14 @@ function createV2Texture(
     draw(ctx, width, height);
   }
 
+  const gpu = getGpuProfile();
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = colorSpace;
   tex.minFilter = isColor
     ? THREE.LinearMipmapNearestFilter
     : THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = isColor ? 16 : 4;
+  tex.anisotropy = isColor ? gpu.defaultAnisotropy : gpu.dataAnisotropy;
   tex.needsUpdate = true;
   v2TexCache.set(key, tex);
   return tex;
@@ -519,17 +524,20 @@ function createV2DataTexture(
   height: number,
   draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
   crispMipmaps = false,
+  scale = 1,
 ): THREE.CanvasTexture {
   const cached = v2TexCache.get(key);
   if (cached) return cached;
 
-  // Keep shared Tier 1/2/3 & Noble PBR maps at full native 1.0x resolution
-  // so gilded borders and multi-facet crystal normals stay crisp without specular blur.
+  const gpu = getGpuProfile();
+  const pw = Math.max(64, Math.round(width * scale));
+  const ph = Math.max(64, Math.round(height * scale));
   const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = pw;
+  canvas.height = ph;
   const ctx = canvas.getContext('2d');
   if (ctx) {
+    if (scale !== 1) ctx.scale(pw / width, ph / height);
     draw(ctx, width, height);
   }
 
@@ -538,9 +546,9 @@ function createV2DataTexture(
   if (crispMipmaps) {
     tex.minFilter = THREE.LinearMipmapNearestFilter;
     tex.magFilter = THREE.LinearFilter;
-    tex.anisotropy = 16;
+    tex.anisotropy = gpu.cardAnisotropy;
   } else {
-    tex.anisotropy = 8;
+    tex.anisotropy = gpu.dataAnisotropy;
   }
   tex.needsUpdate = true;
   v2TexCache.set(key, tex);
@@ -548,9 +556,48 @@ function createV2DataTexture(
 }
 
 /**
- * Creates a cached 2x-supersampled HiDPI CanvasTexture backed by an optional static oil-painting image.
- * Vector typography, gilded borders, gem cuts, and cost medallions rasterize at 1024x1408 / 1024x1024
- * physical resolution with LinearMipmapNearestFilter + 16x anisotropy for print-sharp legibility.
+ * Frame-paced GPU texture upload queue: spreads simultaneous AVIF artwork arrivals
+ * (up to 3 Canvas2D redraws + texSubImage2D/generateMipmap uploads per frame) so
+ * integrated GPUs never stall for 200ms when 12+ cards finish decoding at once.
+ */
+const pendingTextureUploadQueue: (() => void)[] = [];
+let uploadFlushScheduled = false;
+
+function scheduleBatchedTextureUpload(job: () => void): void {
+  pendingTextureUploadQueue.push(job);
+  if (uploadFlushScheduled) return;
+  uploadFlushScheduled = true;
+
+  const flush = () => {
+    const budget = getGpuProfile().tier === 'balanced' ? 2 : 4;
+    let ran = 0;
+    while (pendingTextureUploadQueue.length > 0 && ran < budget) {
+      const next = pendingTextureUploadQueue.shift();
+      next?.();
+      ran += 1;
+    }
+    if (ran > 0) {
+      requestRenderFrame();
+    }
+    if (pendingTextureUploadQueue.length > 0) {
+      requestAnimationFrame(flush);
+    } else {
+      uploadFlushScheduled = false;
+    }
+  };
+
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(flush);
+  } else {
+    flush();
+  }
+}
+
+/**
+ * Creates a cached GPU-budgeted HiDPI CanvasTexture backed by an optional static oil-painting image.
+ * Vector typography, gilded borders, gem cuts, and cost medallions rasterize at 768x1056 (high)
+ * or 512x704 (balanced integrated GPU) — still 2.5x-3.5x supersampled over screen pixels while
+ * slashing uncompressed texture VRAM by up to 75%.
  */
 function createAsyncArtTexture(
   key: string,
@@ -564,13 +611,14 @@ function createAsyncArtTexture(
     artImg: HTMLImageElement | null,
   ) => void,
   colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
-  supersample = 2,
+  supersample?: number,
 ): THREE.CanvasTexture {
   const cached = v2TexCache.get(key);
   if (cached) return cached;
 
+  const gpu = getGpuProfile();
   const isColor = colorSpace === THREE.SRGBColorSpace;
-  const ss = isColor ? supersample : 1;
+  const ss = isColor ? (supersample ?? gpu.cardSupersample) : 1;
   const pw = Math.round(width * ss);
   const ph = Math.round(height * ss);
 
@@ -580,6 +628,7 @@ function createAsyncArtTexture(
   const ctx = canvas.getContext('2d');
 
   let loadedImg: HTMLImageElement | null = null;
+  let dirtyQueued = false;
 
   const drawFrame = () => {
     if (!ctx) return;
@@ -593,20 +642,28 @@ function createAsyncArtTexture(
     ctx.restore();
   };
 
+  const queueRedraw = () => {
+    if (dirtyQueued) return;
+    dirtyQueued = true;
+    scheduleBatchedTextureUpload(() => {
+      dirtyQueued = false;
+      drawFrame();
+      tex.needsUpdate = true;
+    });
+  };
+
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = colorSpace;
   tex.minFilter = isColor
     ? THREE.LinearMipmapNearestFilter
     : THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = isColor ? 16 : 4;
+  tex.anisotropy = isColor ? gpu.cardAnisotropy : gpu.dataAnisotropy;
 
   if (artUrl) {
     loadedImg = loadArtImage(artUrl, (img) => {
       loadedImg = img;
-      drawFrame();
-      tex.needsUpdate = true;
-      requestRenderFrame();
+      queueRedraw();
     });
   }
 
@@ -617,9 +674,7 @@ function createAsyncArtTexture(
   // If Cinzel webfont finishes loading after frame 0, redraw once cleanly so lining numerals upgrade seamlessly
   if (isColor) {
     onCinzelFontReady(() => {
-      drawFrame();
-      tex.needsUpdate = true;
-      requestRenderFrame();
+      queueRedraw();
     });
   }
 
@@ -1956,10 +2011,11 @@ export function getCardPbrMapsV2(
   tier: CardTier,
   bonus: GemColor,
 ): CardFrontPbrBundle {
-  const key = `card-front-pbr-v6-t${tier}-${bonus}`;
+  const key = `card-front-pbr-v7-t${tier}-${bonus}`;
   const cached = cardFrontPbrCache.get(key);
   if (cached) return cached;
 
+  const gpu = getGpuProfile();
   const w = 512;
   const h = 704;
   const headerH = 144;
@@ -1981,79 +2037,93 @@ export function getCardPbrMapsV2(
     }
   };
 
-  const metalnessMap = createV2DataTexture(`${key}-metal`, w, h, (ctx) => {
-    // Pure dielectric across card linen, artwork, cost badges, AND gemstone interior
-    // (guarantees zero dark metallic crushing on White Diamond / Onyx / Sapphire at any angle!)
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, w, h);
+  // Deduplicated across bonus colors (only 3 tier maps total instead of 15) at 0.5x (256x352): -95% VRAM!
+  const metalnessMap = createV2DataTexture(
+    `card-front-pbr-v7-metal-t${tier}`,
+    w,
+    h,
+    (ctx) => {
+      // Pure dielectric across card linen, artwork, cost badges, AND gemstone interior
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, w, h);
 
-    // Satin brushed gold-leaf metalness strictly on hairline borders, header rule, bezel ring & tier pips
-    traceRoundedRect(ctx, 10, 10, w - 20, h - 20, 20);
-    ctx.strokeStyle = '#c4c4c4';
-    ctx.lineWidth = 5;
-    ctx.stroke();
+      // Satin brushed gold-leaf metalness strictly on hairline borders, header rule, bezel ring & tier pips
+      traceRoundedRect(ctx, 10, 10, w - 20, h - 20, 20);
+      ctx.strokeStyle = '#c4c4c4';
+      ctx.lineWidth = 5;
+      ctx.stroke();
 
-    traceRoundedRect(ctx, 19, 19, w - 38, h - 38, 11);
-    ctx.strokeStyle = '#9c9c9c';
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+      traceRoundedRect(ctx, 19, 19, w - 38, h - 38, 11);
+      ctx.strokeStyle = '#9c9c9c';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    ctx.fillStyle = '#c4c4c4';
-    ctx.fillRect(10, headerH - 1.5, w - 20, 3.5);
-    ctx.fillStyle = '#909090';
-    ctx.fillRect(20, headerH + 5, w - 40, 1.5);
-    ctx.beginPath();
-    ctx.moveTo(w * 0.5, headerH - 6);
-    ctx.lineTo(w * 0.5 + 9, headerH + 1);
-    ctx.lineTo(w * 0.5, headerH + 8);
-    ctx.lineTo(w * 0.5 - 9, headerH + 1);
-    ctx.closePath();
-    ctx.fillStyle = '#c8c8c8';
-    ctx.fill();
+      ctx.fillStyle = '#c4c4c4';
+      ctx.fillRect(10, headerH - 1.5, w - 20, 3.5);
+      ctx.fillStyle = '#909090';
+      ctx.fillRect(20, headerH + 5, w - 40, 1.5);
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5, headerH - 6);
+      ctx.lineTo(w * 0.5 + 9, headerH + 1);
+      ctx.lineTo(w * 0.5, headerH + 8);
+      ctx.lineTo(w * 0.5 - 9, headerH + 1);
+      ctx.closePath();
+      ctx.fillStyle = '#c8c8c8';
+      ctx.fill();
 
-    ctx.beginPath();
-    ctx.arc(gemCx, gemCy, 49, 0, Math.PI * 2);
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = '#c8c8c8';
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(gemCx, gemCy, 49, 0, Math.PI * 2);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = '#c8c8c8';
+      ctx.stroke();
 
-    drawTierLozengesMask(ctx, '#c4c4c4');
-  });
+      drawTierLozengesMask(ctx, '#c4c4c4');
+    },
+    false,
+    0.5,
+  );
 
-  const roughnessMap = createV2DataTexture(`${key}-rough`, w, h, (ctx) => {
-    // Velvety matte museum linen cardstock (~0.86) across artwork & header
-    ctx.fillStyle = '#dbdbdb';
-    ctx.fillRect(0, 0, w, h);
-    drawLinenTexture(ctx, w, h, 0.035, 0.045, 3);
+  // Deduplicated across tiers (only 5 gem maps total instead of 15) at 0.5x (256x352): -92% VRAM!
+  const roughnessMap = createV2DataTexture(
+    `card-front-pbr-v7-rough-${bonus}`,
+    w,
+    h,
+    (ctx) => {
+      // Velvety matte museum linen cardstock (~0.86) across artwork & header
+      ctx.fillStyle = '#dbdbdb';
+      ctx.fillRect(0, 0, w, h);
+      drawLinenTexture(ctx, w, h, 0.035, 0.045, 3);
 
-    // Satin brushed gold-leaf border, filigree, header rule & circular bezel ring (~0.34)
-    traceRoundedRect(ctx, 10, 10, w - 20, h - 20, 20);
-    ctx.strokeStyle = '#585858';
-    ctx.lineWidth = 5.5;
-    ctx.stroke();
+      // Satin brushed gold-leaf border, filigree, header rule & circular bezel ring (~0.34)
+      traceRoundedRect(ctx, 10, 10, w - 20, h - 20, 20);
+      ctx.strokeStyle = '#585858';
+      ctx.lineWidth = 5.5;
+      ctx.stroke();
 
-    traceRoundedRect(ctx, 19, 19, w - 38, h - 38, 11);
-    ctx.strokeStyle = '#6c6c6c';
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+      traceRoundedRect(ctx, 19, 19, w - 38, h - 38, 11);
+      ctx.strokeStyle = '#6c6c6c';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    ctx.fillStyle = '#585858';
-    ctx.fillRect(10, headerH - 1.5, w - 20, 3.5);
+      ctx.fillStyle = '#585858';
+      ctx.fillRect(10, headerH - 1.5, w - 20, 3.5);
 
-    ctx.beginPath();
-    ctx.arc(gemCx, gemCy, 49, 0, Math.PI * 2);
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = '#525252';
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(gemCx, gemCy, 49, 0, Math.PI * 2);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = '#525252';
+      ctx.stroke();
 
-    drawTierLozengesMask(ctx, '#565656');
+      // Optically polished Mohs 9-10 crystal gloss (~0.07) strictly inside the cut gemstone polygon!
+      drawGemSilhouetteMask(ctx, bonus, gemCx, gemCy, 42, '#121212');
+    },
+    false,
+    0.5,
+  );
 
-    // Optically polished Mohs 9-10 crystal gloss (~0.07) strictly inside the cut gemstone polygon!
-    drawGemSilhouetteMask(ctx, bonus, gemCx, gemCy, 42, '#121212');
-  });
-
+  // Deduplicated across tiers (only 5 gem normal maps total instead of 15!)
   const normalMap = createV2DataTexture(
-    `${key}-normal`,
+    `card-front-pbr-v7-normal-${bonus}`,
     w,
     h,
     (ctx) => {
@@ -2081,19 +2151,21 @@ export function getCardPbrMapsV2(
       drawGemFacetNormalMap(ctx, bonus, gemCx, gemCy, 42);
     },
     true,
+    gpu.cardNormalScale,
   );
 
+  // Deduplicated across tiers (only 5 gem mask maps total instead of 15) at 0.5x (256x352)!
   const clearcoatMap = createV2DataTexture(
-    `${key}-clearcoat`,
+    `card-front-pbr-v7-gemmask-${bonus}`,
     w,
     h,
     (ctx) => {
-      // Zero clearcoat on matte linen artwork; 100% dielectric crystal clearcoat strictly on gemstone!
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, w, h);
       drawGemSilhouetteMask(ctx, bonus, gemCx, gemCy, 42, '#ffffff');
     },
-    true,
+    false,
+    0.5,
   );
 
   const bundle: CardFrontPbrBundle = {
@@ -2350,7 +2422,7 @@ export function getCardBackTextureV2(tier: CardTier): THREE.CanvasTexture {
     for (let i = 0; i < tier; i++) {
       drawGoldDiamondLozenge(ctx, startX + i * spacing, lozY, 10, 14);
     }
-  }, THREE.SRGBColorSpace, 2);
+  }, THREE.SRGBColorSpace, getGpuProfile().cardBackSupersample);
 }
 
 /** Paired non-color PBR maps for V2 Edge-to-Edge Procedural Card Backs */
@@ -2421,21 +2493,21 @@ export function getCardBackPbrMapsV2(tier: CardTier): PbrMapSet {
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
     drawFoil(ctx, '#888888', '#686868', '#000000');
-  });
+  }, false, 0.5);
 
   const roughnessMap = createV2DataTexture(`${key}-rough`, w, h, (ctx) => {
     ctx.fillStyle = '#d8d8d8';
     ctx.fillRect(0, 0, w, h);
     drawLinenTexture(ctx, w, h, 0.045, 0.055, 3);
     drawFoil(ctx, '#767676', '#8a8a8a', '#c8c8c8');
-  });
+  }, false, 0.5);
 
   const bumpMap = createV2DataTexture(`${key}-bump`, w, h, (ctx) => {
     ctx.fillStyle = '#747474';
     ctx.fillRect(0, 0, w, h);
     drawLinenTexture(ctx, w, h, 0.035, 0.035, 3);
     drawFoil(ctx, '#c4c4c4', '#a4a4a4', '#686868');
-  });
+  }, false, 0.5);
 
   const bundle: PbrMapSet = { roughnessMap, metalnessMap, bumpMap };
   v2PbrCache.set(key, bundle);
@@ -2905,7 +2977,7 @@ export function getNoblePbrMapsV2(): PbrMapSet {
 
     ctx.fillStyle = '#909090';
     ctx.fillRect(stripW - 1.5, 10, 3.5, h - 20);
-  });
+  }, false, 0.5);
 
   const roughnessMap = createV2DataTexture(`${key}-rough`, w, h, (ctx) => {
     // Uniform glare-free matte-satin Renaissance gallery canvas (~0.83) across portrait & requirement strip
@@ -2920,7 +2992,7 @@ export function getNoblePbrMapsV2(): PbrMapSet {
 
     ctx.fillStyle = '#787878';
     ctx.fillRect(stripW - 1.5, 10, 3.5, h - 20);
-  });
+  }, false, 0.5);
 
   const bumpMap = createV2DataTexture(`${key}-bump`, w, h, (ctx) => {
     ctx.fillStyle = '#767676';
@@ -2934,7 +3006,7 @@ export function getNoblePbrMapsV2(): PbrMapSet {
 
     ctx.fillStyle = '#b4b4b4';
     ctx.fillRect(stripW - 1.5, 10, 3.5, h - 20);
-  });
+  }, false, 0.5);
 
   const bundle: PbrMapSet = { roughnessMap, metalnessMap, bumpMap };
   v2PbrCache.set(key, bundle);

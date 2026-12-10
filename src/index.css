@@ -77,11 +77,11 @@
 .hud-glass {
   background: linear-gradient(
     180deg,
-    rgba(32, 25, 19, 0.86) 0%,
-    rgba(22, 17, 13, 0.88) 100%
+    rgba(32, 25, 19, 0.9) 0%,
+    rgba(22, 17, 13, 0.92) 100%
   );
-  backdrop-filter: blur(12px) saturate(128%);
-  -webkit-backdrop-filter: blur(12px) saturate(128%);
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
   border: 1px solid rgba(224, 196, 138, 0.22);
   box-shadow:
     inset 0 1px 0 rgba(255, 248, 232, 0.12),
@@ -92,11 +92,11 @@
 .hud-glass-elevated {
   background: linear-gradient(
     180deg,
-    rgba(36, 28, 21, 0.92) 0%,
-    rgba(23, 18, 14, 0.94) 100%
+    rgba(36, 28, 21, 0.94) 0%,
+    rgba(23, 18, 14, 0.96) 100%
   );
-  backdrop-filter: blur(16px) saturate(132%);
-  -webkit-backdrop-filter: blur(16px) saturate(132%);
+  backdrop-filter: blur(10px) saturate(124%);
+  -webkit-backdrop-filter: blur(10px) saturate(124%);
   border: 1px solid rgba(226, 198, 140, 0.28);
   box-shadow:
     inset 0 1px 0 rgba(255, 248, 232, 0.14),
@@ -107,17 +107,55 @@
 .hud-glass-active {
   background: linear-gradient(
     180deg,
-    rgba(48, 37, 25, 0.92) 0%,
-    rgba(27, 21, 15, 0.92) 100%
+    rgba(48, 37, 25, 0.93) 0%,
+    rgba(27, 21, 15, 0.94) 100%
   );
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  backdrop-filter: blur(10px) saturate(126%);
+  -webkit-backdrop-filter: blur(10px) saturate(126%);
   border: 1px solid rgba(232, 200, 126, 0.56);
   box-shadow:
     inset 0 1px 0 rgba(246, 224, 166, 0.32),
     0 0 24px rgba(226, 194, 118, 0.16),
     0 14px 36px rgba(0, 0, 0, 0.58),
     0 2px 8px rgba(0, 0, 0, 0.38);
+}
+
+/* On integrated GPUs (Windows AMD Vega/RDNA iGPU, Intel UHD/Iris, software), avoid real-time
+   compositor backdrop-filter readback blur & multi-pass drop-shadow filters over the live WebGL
+   canvas, preventing 100-400ms Windows DWM/Skia pipeline stalls during camera glides & dealing. */
+html[data-gpu-tier="balanced"] .hud-glass,
+html[data-gpu-tier="balanced"] .hud-glass-elevated,
+html[data-gpu-tier="balanced"] .hud-glass-active,
+html[data-gpu-tier="balanced"] .hud-glass-danger,
+html[data-gpu-tier="balanced"] .merchant-wing-plaque,
+html[data-gpu-tier="balanced"] .merchant-wing-plaque-active,
+html[data-gpu-tier="balanced"] .guild-charter {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-gpu-tier="balanced"] .hud-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(32, 25, 19, 0.96) 0%,
+    rgba(20, 16, 12, 0.97) 100%
+  );
+}
+
+html[data-gpu-tier="balanced"] .hud-glass-elevated,
+html[data-gpu-tier="balanced"] .guild-charter {
+  background: linear-gradient(
+    180deg,
+    rgba(36, 28, 21, 0.98) 0%,
+    rgba(20, 16, 12, 0.98) 100%
+  );
+}
+
+html[data-gpu-tier="balanced"] .hud-wing-shadow-left,
+html[data-gpu-tier="balanced"] .hud-wing-shadow-left-active,
+html[data-gpu-tier="balanced"] .hud-wing-shadow-right,
+html[data-gpu-tier="balanced"] .hud-wing-shadow-right-active {
+  filter: none;
 }
 
 /* Heirloom Left/Right Table-Hugging Merchant Seat Plaques */

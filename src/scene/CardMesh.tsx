@@ -64,13 +64,13 @@ export function CardMesh({
   deckCount,
 }: CardMeshProps) {
   const groupRef = useRef<THREE.Group>(null);
+  const cardMeshRef = useRef<THREE.Mesh>(null);
   const auraMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const contactShadowRef = useRef<THREE.Mesh>(null);
   const contactShadowMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const liftShadowRef = useRef<THREE.Mesh>(null);
   const liftShadowMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const [hovered, setHovered] = useState(false);
-  const [dealDone, setDealDone] = useState(false);
   const hoveredRef = useRef(false);
   const suppressHoverAfterDeselectRef = useRef(false);
   const tiltRef = useRef({ x: 0, z: 0 });
@@ -131,32 +131,26 @@ export function CardMesh({
       ? goldAuraTex
       : directAuraTex;
 
-  // Shared per-tier back material + crisp MeshPhysicalMaterial front with pixel-aligned
-  // multi-facet crystal normalMap & gem-only clearcoat (pure dielectric — rich color + angle-dependent sparkle!)
+  // Shared per-tier back material + lean MeshStandardMaterial front with pixel-aligned
+  // multi-facet crystal normalMap & gem-only custom sparkle pass (zero MeshPhysicalMaterial uber-shader!)
   const { flightMaterials, settledMaterials, frontMat } = useMemo(() => {
     const frontTex = getCardFrontTextureV2(card);
     const frontPbr = getCardPbrMapsV2(tier, card.bonus);
     const backMat = getSharedCardBackMaterial(tier);
 
     const fMat = applyCardFrontGemShader(
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         map: frontTex,
         roughnessMap: frontPbr.roughnessMap,
         metalnessMap: frontPbr.metalnessMap,
         normalMap: frontPbr.normalMap,
         normalScale: new THREE.Vector2(1.0, 1.0),
-        clearcoat: 1.0,
-        clearcoatMap: frontPbr.clearcoatMap,
-        clearcoatRoughness: 0.045,
-        clearcoatNormalMap: frontPbr.normalMap,
-        clearcoatNormalScale: new THREE.Vector2(1.0, 1.0),
-        ior: 1.5,
-        specularIntensity: 1.0,
         roughness: 1.0,
         metalness: 1.0,
         envMapIntensity: 0.34,
       }),
       card.bonus,
+      frontPbr.clearcoatMap,
     );
 
     return {
@@ -181,6 +175,8 @@ export function CardMesh({
     };
   }, []);
 
+  const isShaderPrimerCard = tier === 3 && slotIndex === 0;
+
   useFrame((_, delta) => {
     const g = groupRef.current;
     if (!g) return;
@@ -194,7 +190,15 @@ export function CardMesh({
       elapsedRef.current += dt;
 
       if (elapsedRef.current < startDelay) {
-        g.visible = false;
+        // Only the very first card (tier 3, slot 0) stays visible at microscopic scale on frame 0
+        // to pre-compile the ONE shared card shader upfront; the other 11 cards remain visible=false
+        // until their staggered startDelay so GPU texture uploads spread 1-by-1 across the deal!
+        if (isShaderPrimerCard) {
+          g.visible = true;
+          g.scale.setScalar(0.0001);
+        } else {
+          g.visible = false;
+        }
         if (contactShadowRef.current) contactShadowRef.current.visible = false;
         if (liftShadowRef.current) liftShadowRef.current.visible = false;
         if (auraMat) auraMat.opacity = 0;
@@ -205,6 +209,7 @@ export function CardMesh({
       if (!dealSoundPlayedRef.current) {
         dealSoundPlayedRef.current = true;
         g.visible = true;
+        g.scale.set(1, 1, 1);
         if (contactShadowRef.current) contactShadowRef.current.visible = true;
         if (liftShadowRef.current) liftShadowRef.current.visible = true;
         soundEngine.playCardDeal();
@@ -256,7 +261,10 @@ export function CardMesh({
         g.position.set(targetPos[0], targetPos[1], targetPos[2]);
         g.rotation.set(0, 0, 0);
         dealCompleteRef.current = true;
-        setDealDone(true);
+        if (cardMeshRef.current) {
+          cardMeshRef.current.geometry = sharedRoundedCardFrontGeo;
+          cardMeshRef.current.material = settledMaterials;
+        }
       }
       requestRenderFrame();
       return;
@@ -489,7 +497,8 @@ export function CardMesh({
 
       <group
         ref={groupRef}
-        visible={false}
+        visible={isShaderPrimerCard}
+        scale={isShaderPrimerCard ? [0.0001, 0.0001, 0.0001] : [1, 1, 1]}
         position={dealMetaRef.current.origin}
         rotation={[0, 0, Math.PI]}
         onClick={handleClick}
@@ -529,8 +538,9 @@ export function CardMesh({
         }}
       >
         <mesh
-          geometry={dealDone ? sharedRoundedCardFrontGeo : sharedRoundedCardGeo}
-          material={dealDone ? settledMaterials : flightMaterials}
+          ref={cardMeshRef}
+          geometry={sharedRoundedCardGeo}
+          material={flightMaterials}
         />
       </group>
     </group>

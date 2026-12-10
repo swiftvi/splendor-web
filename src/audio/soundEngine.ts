@@ -111,26 +111,55 @@ class SoundEngine {
     }
   }
 
-  /** Decode all prefetched WAV samples once AudioContext is created */
+  /** Decode prefetched M4A samples incrementally so first click never bursts 15 decodes at once */
   private decodeAllSamples(ctx: AudioContext): void {
     if (this.decodingStarted) return;
     this.decodingStarted = true;
     this.prefetchRawSamples();
 
-    for (const file of ALL_SAMPLE_FILES) {
+    let idx = 0;
+    const decodeNext = () => {
+      if (idx >= ALL_SAMPLE_FILES.length) return;
+      const file = ALL_SAMPLE_FILES[idx++];
       const rawPromise = this.rawSamplePromises.get(file);
-      if (!rawPromise) continue;
-      void rawPromise.then(async (arr) => {
-        if (!arr || this.decodedSamples.has(file)) return;
-        try {
-          // Slice copy so AudioContext.decodeAudioData never detaches cached buffer
-          const decoded = await ctx.decodeAudioData(arr.slice(0));
-          this.decodedSamples.set(file, decoded);
-        } catch {
-          // Gracefully skip if browser rejects decode in headless/restricted environment
-        }
-      });
+      if (rawPromise) {
+        void rawPromise.then(async (arr) => {
+          if (!arr || this.decodedSamples.has(file)) return;
+          try {
+            // Slice copy so AudioContext.decodeAudioData never detaches cached buffer
+            const decoded = await ctx.decodeAudioData(arr.slice(0));
+            this.decodedSamples.set(file, decoded);
+          } catch {
+            // Gracefully skip if browser rejects decode in headless/restricted environment
+          }
+        });
+      }
+      if (idx < ALL_SAMPLE_FILES.length && typeof window !== 'undefined') {
+        window.setTimeout(decodeNext, 35);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.setTimeout(decodeNext, 45);
     }
+  }
+
+  isContextReady(): boolean {
+    return this.ctx !== null && this.ctx.state === 'running';
+  }
+
+  /**
+   * Warms the AudioContext cleanly after a high-priority visual transition (e.g. first camera glide)
+   * settles so cold OS audio device initialization never stalls frame 1 of an animation.
+   */
+  scheduleWarmAfterTransition(delayMs = 780): void {
+    if (this.ctx || typeof window === 'undefined') return;
+    window.setTimeout(() => {
+      if (this.ctx) return;
+      const ctx = this.createContext();
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+    }, delayMs);
   }
 
   /** Non-repeating round-robin picker across real sample variations */
@@ -230,7 +259,12 @@ class SoundEngine {
       window.removeEventListener('keydown', unlock, true);
     };
 
-    const unlock = () => {
+    const unlock = (e: Event) => {
+      // Never block the opening frame of a camera preset switch on cold OS AudioContext init (~70-250ms)
+      const target = e.target as HTMLElement | null;
+      if (!this.ctx && target?.closest?.('button[aria-label^="切换视角"]')) {
+        return;
+      }
       const ctx = this.createContext();
       if (!ctx) {
         removeListeners();

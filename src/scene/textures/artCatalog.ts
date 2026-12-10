@@ -1,10 +1,11 @@
 import { CardTier } from '../../game-core';
+import { getGpuProfile } from '../gpuProfile';
 
 const ART_BASE = `${import.meta.env.BASE_URL}art`;
 
 /**
  * 15 Tier I cards temporarily pending image-model quota reset.
- * Once generated into `public/art/cards/<id>.jpg`, removing an ID from this set
+ * Once generated into `public/art/cards/<id>.avif`, removing an ID from this set
  * immediately enables its bespoke oil painting with zero code changes elsewhere.
  */
 const PENDING_CARD_ART_IDS = new Set<string>([
@@ -25,9 +26,14 @@ const PENDING_CARD_ART_IDS = new Set<string>([
   't1-black-8',
 ]);
 
+function useUltraArtPack(): boolean {
+  return getGpuProfile().tier === 'ultra';
+}
+
 export function getCardArtUrl(cardId: string): string | null {
   if (PENDING_CARD_ART_IDS.has(cardId)) return null;
-  return `${ART_BASE}/cards/${cardId}.avif`;
+  const sub = useUltraArtPack() ? 'ultra/cards' : 'cards';
+  return `${ART_BASE}/${sub}/${cardId}.avif`;
 }
 
 export function getCardBackArtUrl(tier: CardTier): string {
@@ -35,7 +41,8 @@ export function getCardBackArtUrl(tier: CardTier): string {
 }
 
 export function getNobleArtUrl(nobleId: string): string {
-  return `${ART_BASE}/nobles/${nobleId}.avif`;
+  const sub = useUltraArtPack() ? 'ultra/nobles' : 'nobles';
+  return `${ART_BASE}/${sub}/${nobleId}.avif`;
 }
 
 interface CachedArtEntry {
@@ -50,7 +57,8 @@ const imageCache = new Map<string, CachedArtEntry>();
  * Deduplicated async image loader for static museum oil-painting textures.
  * - Returns the loaded `HTMLImageElement` immediately if already cached.
  * - Otherwise triggers a single network fetch and invokes `onLoad` once ready.
- * - Silently ignores errors so the procedural canvas texture remains intact.
+ * - Automatically falls back from `/art/ultra/...` to standard `/art/...` if needed,
+ *   and silently ignores errors so the procedural canvas texture remains intact.
  */
 export function loadArtImage(
   url: string,
@@ -77,6 +85,8 @@ export function loadArtImage(
   };
   imageCache.set(url, entry);
 
+  let triedStandardFallback = false;
+
   img.onload = () => {
     entry.status = 'loaded';
     const pending = entry.listeners.splice(0, entry.listeners.length);
@@ -86,6 +96,11 @@ export function loadArtImage(
   };
 
   img.onerror = () => {
+    if (!triedStandardFallback && url.includes('/art/ultra/')) {
+      triedStandardFallback = true;
+      img.src = url.replace('/art/ultra/', '/art/');
+      return;
+    }
     entry.status = 'error';
     entry.listeners.length = 0;
   };

@@ -1,3 +1,5 @@
+import { readdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   GEM_COLORS,
@@ -393,5 +395,18 @@ describe('Splendor Game Core', () => {
     const s2 = applyAction(s1, { type: 'PASS_TURN' });
     expect(s2.phase).toBe('GAME_OVER');
     expect(s2.winnerIds).toEqual(['p2']);
+  });
+
+  it('ships complete 1-to-1 ultra 2x HD art pack matching every standard card and noble painting', () => {
+    const artRoot = resolve(process.cwd(), 'public/art');
+    const stdCards = readdirSync(resolve(artRoot, 'cards')).filter((f) => f.endsWith('.avif')).sort();
+    const ultraCards = readdirSync(resolve(artRoot, 'ultra/cards')).filter((f) => f.endsWith('.avif')).sort();
+    const stdNobles = readdirSync(resolve(artRoot, 'nobles')).filter((f) => f.endsWith('.avif')).sort();
+    const ultraNobles = readdirSync(resolve(artRoot, 'ultra/nobles')).filter((f) => f.endsWith('.avif')).sort();
+
+    expect(stdCards).toHaveLength(75);
+    expect(ultraCards).toEqual(stdCards);
+    expect(stdNobles).toHaveLength(10);
+    expect(ultraNobles).toEqual(stdNobles);
   });
 });

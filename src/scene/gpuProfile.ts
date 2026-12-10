@@ -240,8 +240,8 @@ export function getGpuProfile(): GpuProfile {
       cardAnisotropy: 16,
       defaultAnisotropy: 8,
       dataAnisotropy: 4,
-      mapLodBias: -0.65,
-      sharpenAmount: 0.34,
+      mapLodBias: -0.6,
+      sharpenAmount: 0.2,
       enableCameraParallax: !isMobile,
     };
   } else if (tier === 'high') {

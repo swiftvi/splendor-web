@@ -20,7 +20,7 @@ const QUALITY_OPTIONS: readonly {
   {
     id: 'ultra',
     label: '超清 4K',
-    desc: '原生 1:1 渲染与细节锐化',
+    desc: '原生 1:1 渲染与 2x 高清原画包',
   },
   {
     id: 'balanced',

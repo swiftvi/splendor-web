@@ -1,24 +1,30 @@
-/**
- * Automatic GPU tier detection & memory/fillrate budgeting.
- *
- * Integrated GPUs (especially Windows AMD Vega / RDNA 600M-800M & Intel UHD/Iris
- * running over ANGLE D3D11 with shared system RAM and 512MB UMA aperture) suffer
- * severely from 300MB+ uncompressed textures, 4x MSAA at 2x 2.5K/4K DPR, 16x
- * anisotropy with negative LOD bias, PCFSoftShadowMap 9-tap shadow blur, and
- * live `backdrop-filter: blur()` over animating WebGL canvases.
- *
- * This module classifies the host GPU once before Canvas mount so DPR, shadow
- * filtering, anisotropy, texture supersampling, and HUD compositing lock in
- * cleanly with zero mid-load swapchain reallocations.
- */
-
 import { detectIsMobileUserAgent, detectIsTouchDevice } from '../utils/device';
 
-export type GpuTier = 'high' | 'balanced';
+/**
+ * Automatic GPU tier detection, 4K HiDPI fidelity scaling, & memory/fillrate budgeting.
+ *
+ * Balances three distinct real-world hardware profiles:
+ * 1. `ultra` (4K / 5K displays on Apple Silicon, discrete NVIDIA/AMD/Intel Arc GPUs,
+ *    or user-selected "超清 4K"): exact 1:1 native 3840x2160 canvas (zero fractional
+ *    bilinear blur), 2x HiDPI vector/card/noble/trim textures, 512px woven wool felt,
+ *    16x anisotropy, and zero-ringing Contrast-Adaptive Sharpening (CAS).
+ * 2. `high` (1080p / 2K / Mac Retina on discrete or Apple Silicon GPUs): exact 1:1 native
+ *    DPR, crisp 1.5x HiDPI textures, 512px woven wool felt, and subtle CAS micro-sharpen.
+ * 3. `balanced` (AMD Vega/600M-800M & Intel UHD/Iris integrated GPUs, mobile phones, and
+ *    software renderers): eliminates 305MB VRAM paging & Windows DWM backdrop-filter stalls
+ *    while preserving a crisp 1440p + 1.5x card floor if an integrated GPU drives a 4K monitor.
+ */
+
+export type GpuTier = 'ultra' | 'high' | 'balanced';
+export type GpuQualityPref = 'auto' | 'ultra' | 'balanced';
+
+const QUALITY_STORAGE_KEY = 'splendor:gpu-quality-pref';
 
 export interface GpuProfile {
   tier: GpuTier;
+  qualityPref: GpuQualityPref;
   isMobile: boolean;
+  is4kDisplay: boolean;
   rendererName: string;
   /** Maximum effective Canvas pixel ratio */
   maxDpr: number;
@@ -36,20 +42,30 @@ export interface GpuProfile {
   cardNormalScale: number;
   /** Carpet trim overlay resolution scale (base 1210x740) */
   carpetTrimScale: number;
+  /** Procedural emerald wool weave tile resolution (256 or 512) */
+  carpetWeaveSize: 256 | 512;
   /** Chip center well resolution scale (base 512x512) */
   chipWellScale: number;
+  /** Chip outer rim resolution scale (base 1024x256) */
+  chipRimScale: number;
+  /** Chip stack counter escutcheon supersample (1 -> 256x256, 2 -> 512x512) */
+  stackBadgeScale: 1 | 2;
   /** Anisotropy caps (clamped against hardware maxAnisotropy by Three.js) */
   cardAnisotropy: number;
   defaultAnisotropy: number;
   dataAnisotropy: number;
-  /** Subtle negative mipmap LOD bias for card/noble faces */
+  /** Negative mipmap LOD bias for card/noble faces */
   mapLodBias: number;
-  /** Enable pointer camera parallax in tilted views (disabled on integrated GPUs to save frames) */
+  /** Ringing-free Contrast-Adaptive Sharpening strength (0 = off, 0.18-0.36 = crisp 4K oil detail) */
+  sharpenAmount: number;
+  /** Enable pointer camera parallax in tilted views (disabled on integrated GPUs & mobile) */
   enableCameraParallax: boolean;
 }
 
 const INTEGRATED_OR_SOFTWARE_RE =
-  /swiftshader|llvmpipe|software|microsoft basic render|vmware|virtualbox|intel|uhd graphics|iris|hd graphics|mali-g[35]|adreno \(tm\) [345]/i;
+  /swiftshader|llvmpipe|software|microsoft basic render|vmware|virtualbox|uhd graphics|iris|hd graphics|mali-g[35]|adreno \(tm\) [345]/i;
+
+const INTEL_DISCRETE_RE = /intel.*arc\s*a[357]\d{2}|intel.*arc\s*b[57]\d{2}/i;
 
 const AMD_DISCRETE_RE =
   /radeon\s*(rx|pro|vii|r9|r7|hd\s*[789]|w[56789]\d{3}|instinct|frontier)|firepro/i;
@@ -64,11 +80,55 @@ function readQueryOverride(): GpuTier | null {
   if (typeof window === 'undefined') return null;
   try {
     const val = new URLSearchParams(window.location.search).get('gpu');
-    if (val === 'high' || val === 'balanced') return val;
+    if (val === 'ultra' || val === 'high' || val === 'balanced') return val;
   } catch {
     // ignore malformed URLs
   }
   return null;
+}
+
+export function getSavedGpuQualityPref(): GpuQualityPref {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (raw === 'ultra' || raw === 'balanced' || raw === 'auto') return raw;
+  } catch {
+    // ignore storage errors in private mode
+  }
+  return 'auto';
+}
+
+export function setGpuQualityPref(pref: GpuQualityPref): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (pref === 'auto') {
+      window.localStorage.removeItem(QUALITY_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(QUALITY_STORAGE_KEY, pref);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  window.location.reload();
+}
+
+function detectIsMobileHardware(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (detectIsMobileUserAgent()) return true;
+  const minSide = Math.min(window.innerWidth || 1280, window.innerHeight || 720);
+  return detectIsTouchDevice() && minSide <= 540;
+}
+
+function detectIs4kOrHiResDisplay(): boolean {
+  if (typeof window === 'undefined') return false;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const physW = Math.round((window.innerWidth || 1280) * dpr);
+  const physH = Math.round((window.innerHeight || 720) * dpr);
+  const screenPhysW = Math.round((window.screen?.width || 0) * dpr);
+  const screenPhysH = Math.round((window.screen?.height || 0) * dpr);
+  const maxPixels = Math.max(physW * physH, screenPhysW * screenPhysH);
+  // 4K UHD = 3840x2160 (8.29M), 3.2K/4K browser window with chrome bar >= 5.8M physical pixels
+  return maxPixels >= 5_800_000 || Math.max(physW, screenPhysW) >= 3200;
 }
 
 function probeWebGLRendererName(): string {
@@ -104,33 +164,37 @@ function probeWebGLRendererName(): string {
   }
 }
 
-function detectIsMobileHardware(): boolean {
-  if (typeof window === 'undefined') return false;
-  if (detectIsMobileUserAgent()) return true;
-  const minSide = Math.min(window.innerWidth || 1280, window.innerHeight || 720);
-  return detectIsTouchDevice() && minSide <= 540;
-}
+function classifyGpuTier(
+  rendererName: string,
+  isMobile: boolean,
+  is4kDisplay: boolean,
+  savedPref: GpuQualityPref,
+): GpuTier {
+  const queryOverride = readQueryOverride();
+  if (queryOverride) return queryOverride;
 
-function classifyGpuTier(rendererName: string, isMobile: boolean): GpuTier {
-  const override = readQueryOverride();
-  if (override) return override;
+  if (savedPref === 'ultra') return 'ultra';
+  if (savedPref === 'balanced') return 'balanced';
 
   if (isMobile) {
     return 'balanced';
   }
-  if (INTEGRATED_OR_SOFTWARE_RE.test(rendererName)) {
-    return 'balanced';
+  if (
+    HIGH_END_GPU_RE.test(rendererName) ||
+    AMD_DISCRETE_RE.test(rendererName) ||
+    INTEL_DISCRETE_RE.test(rendererName)
+  ) {
+    return is4kDisplay ? 'ultra' : 'high';
   }
-  if (HIGH_END_GPU_RE.test(rendererName) || AMD_DISCRETE_RE.test(rendererName)) {
-    return 'high';
-  }
-  // Any remaining AMD / Radeon string (e.g. "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 ...)")
-  // is an APU / integrated GPU.
-  if (AMD_INTEGRATED_RE.test(rendererName)) {
+  if (
+    INTEGRATED_OR_SOFTWARE_RE.test(rendererName) ||
+    /intel/i.test(rendererName) ||
+    AMD_INTEGRATED_RE.test(rendererName)
+  ) {
     return 'balanced';
   }
 
-  // Fallback heuristic when renderer string is masked (e.g. privacy browsers on Windows/Linux)
+  // Fallback heuristic when renderer string is masked (e.g. privacy browsers)
   if (typeof navigator !== 'undefined') {
     const cores = navigator.hardwareConcurrency || 4;
     const ua = navigator.userAgent || '';
@@ -139,7 +203,7 @@ function classifyGpuTier(rendererName: string, isMobile: boolean): GpuTier {
       return 'balanced';
     }
   }
-  return 'high';
+  return is4kDisplay ? 'ultra' : 'high';
 }
 
 let cachedProfile: GpuProfile | null = null;
@@ -148,51 +212,99 @@ export function getGpuProfile(): GpuProfile {
   if (cachedProfile) return cachedProfile;
 
   const isMobile = detectIsMobileHardware();
+  const is4kDisplay = !isMobile && detectIs4kOrHiResDisplay();
+  const qualityPref = getSavedGpuQualityPref();
   const rendererName = probeWebGLRendererName();
-  const tier = classifyGpuTier(rendererName, isMobile);
+  const tier = classifyGpuTier(rendererName, isMobile, is4kDisplay, qualityPref);
 
-  cachedProfile =
-    tier === 'balanced'
-      ? {
-          tier: 'balanced',
-          isMobile,
-          rendererName,
-          // Phones have small logical screens (~390x844), so 1.75x DPR stays razor-sharp (~1.0M-1.8M px)
-          // while desktop integrated GPUs stay capped at 1.25x (~2.35M px) to avoid 4K MSAA stalls.
-          maxDpr: isMobile ? 1.75 : 1.25,
-          maxCanvasPixels: isMobile ? 2_100_000 : 2_350_000,
-          shadowMode: 'basic',
-          shadowMapSize: 512,
-          cardSupersample: 1.0,
-          cardBackSupersample: 0.75,
-          cardNormalScale: 0.75,
-          carpetTrimScale: 0.8,
-          chipWellScale: 0.5,
-          cardAnisotropy: 4,
-          defaultAnisotropy: 2,
-          dataAnisotropy: 1,
-          mapLodBias: isMobile ? -0.25 : -0.15,
-          enableCameraParallax: false,
-        }
-      : {
-          tier: 'high',
-          isMobile: false,
-          rendererName,
-          maxDpr: 2.0,
-          maxCanvasPixels: 6_000_000,
-          shadowMode: 'percentage',
-          shadowMapSize: 1024,
-          cardSupersample: 1.5,
-          cardBackSupersample: 1.0,
-          cardNormalScale: 1.0,
-          carpetTrimScale: 1.0,
-          chipWellScale: 0.75,
-          cardAnisotropy: 8,
-          defaultAnisotropy: 4,
-          dataAnisotropy: 2,
-          mapLodBias: -0.4,
-          enableCameraParallax: true,
-        };
+  if (tier === 'ultra') {
+    // True 1:1 Native 4K (3840x2160) Print-Sharp Mode
+    cachedProfile = {
+      tier: 'ultra',
+      qualityPref,
+      isMobile,
+      is4kDisplay,
+      rendererName,
+      maxDpr: 2.0,
+      maxCanvasPixels: 9_200_000,
+      shadowMode: 'percentage',
+      shadowMapSize: 1024,
+      cardSupersample: 2.0,
+      cardBackSupersample: 1.5,
+      cardNormalScale: 1.0,
+      carpetTrimScale: 2.0,
+      carpetWeaveSize: 512,
+      chipWellScale: 1.0,
+      chipRimScale: 1.0,
+      stackBadgeScale: 2,
+      cardAnisotropy: 16,
+      defaultAnisotropy: 8,
+      dataAnisotropy: 4,
+      mapLodBias: -0.65,
+      sharpenAmount: 0.34,
+      enableCameraParallax: !isMobile,
+    };
+  } else if (tier === 'high') {
+    // Crisp 1:1 Native DPR for 1080p / 2K / Retina monitors
+    cachedProfile = {
+      tier: 'high',
+      qualityPref,
+      isMobile: false,
+      is4kDisplay,
+      rendererName,
+      maxDpr: 2.0,
+      maxCanvasPixels: 9_200_000,
+      shadowMode: 'percentage',
+      shadowMapSize: 1024,
+      cardSupersample: 1.5,
+      cardBackSupersample: 1.0,
+      cardNormalScale: 1.0,
+      carpetTrimScale: 1.5,
+      carpetWeaveSize: 512,
+      chipWellScale: 0.75,
+      chipRimScale: 0.5,
+      stackBadgeScale: 1,
+      cardAnisotropy: 8,
+      defaultAnisotropy: 4,
+      dataAnisotropy: 2,
+      mapLodBias: -0.45,
+      sharpenAmount: 0.22,
+      enableCameraParallax: true,
+    };
+  } else {
+    // Balanced (Integrated GPU / Mobile): keeps VRAM & fillrate lean,
+    // while giving 4K-attached integrated GPUs a crisp 1440p + 1.5x card floor instead of blurry 1080p!
+    const crisp4kIgpu = !isMobile && is4kDisplay;
+    cachedProfile = {
+      tier: 'balanced',
+      qualityPref,
+      isMobile,
+      is4kDisplay,
+      rendererName,
+      maxDpr: isMobile ? 1.75 : crisp4kIgpu ? 1.5 : 1.25,
+      maxCanvasPixels: isMobile
+        ? 2_100_000
+        : crisp4kIgpu
+          ? 3_800_000
+          : 2_350_000,
+      shadowMode: 'basic',
+      shadowMapSize: 512,
+      cardSupersample: crisp4kIgpu ? 1.5 : 1.0,
+      cardBackSupersample: crisp4kIgpu ? 1.0 : 0.75,
+      cardNormalScale: crisp4kIgpu ? 1.0 : 0.75,
+      carpetTrimScale: crisp4kIgpu ? 1.25 : 0.8,
+      carpetWeaveSize: crisp4kIgpu ? 512 : 256,
+      chipWellScale: crisp4kIgpu ? 0.75 : 0.5,
+      chipRimScale: 0.5,
+      stackBadgeScale: 1,
+      cardAnisotropy: crisp4kIgpu ? 8 : 4,
+      defaultAnisotropy: crisp4kIgpu ? 4 : 2,
+      dataAnisotropy: 1,
+      mapLodBias: crisp4kIgpu ? -0.45 : isMobile ? -0.25 : -0.15,
+      sharpenAmount: crisp4kIgpu ? 0.28 : 0.14,
+      enableCameraParallax: false,
+    };
+  }
 
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.gpuTier = cachedProfile.tier;
@@ -202,8 +314,9 @@ export function getGpuProfile(): GpuProfile {
 }
 
 /**
- * Computes a pixel-budgeted DPR for the current viewport so high-DPI 2.5K/4K
- * integrated-GPU laptops never allocate 8M-16M pixel 4x MSAA framebuffers.
+ * Computes a pixel-budgeted DPR for the current viewport.
+ * Preserves exact 1:1 native DPR whenever within budget (eliminating 85% fractional bilinear blur
+ * on 4K displays), while protecting integrated GPUs from 16M-pixel MSAA overload.
  */
 export function computeSafeCanvasDpr(profile: GpuProfile): number {
   if (typeof window === 'undefined') return 1;
@@ -211,6 +324,10 @@ export function computeSafeCanvasDpr(profile: GpuProfile): number {
   const w = Math.max(320, window.innerWidth || 1280);
   const h = Math.max(240, window.innerHeight || 720);
   const budgetDpr = Math.sqrt(profile.maxCanvasPixels / (w * h));
-  const clamped = Math.min(nativeDpr, profile.maxDpr, budgetDpr);
+  const targetMax = Math.min(nativeDpr, profile.maxDpr);
+  if (budgetDpr >= targetMax - 0.01) {
+    return targetMax;
+  }
+  const clamped = Math.min(targetMax, budgetDpr);
   return Math.max(1, Math.round(clamped * 20) / 20);
 }

@@ -2296,7 +2296,7 @@ export function getCarpetMaterialMaps(
   repeatY = 7,
 ): CarpetMapSet {
   if (!baseCarpetMaps) {
-    const S = 256;
+    const S = getGpuProfile().carpetWeaveSize;
     const height = new Float32Array(S * S);
     const nap = new Float32Array(S * S);
 

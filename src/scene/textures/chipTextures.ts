@@ -399,7 +399,11 @@ export function getLuxuryChipRimTexture(color: TokenColor): THREE.CanvasTexture 
       // Subtle tactile porcelain grain
       drawCeramicMicroGrain(ctx, w, h, 3, 0.03, 0.035);
     },
-    { wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, scale: 0.5 },
+    {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      scale: getGpuProfile().chipRimScale,
+    },
   );
 }
 
@@ -1576,6 +1580,6 @@ export function getTokenStackBadgeTexture(
         ctx.restore();
       }
     },
-    { scale: 1, redrawOnCinzelReady: true },
+    { scale: getGpuProfile().stackBadgeScale, redrawOnCinzelReady: true },
   );
 }

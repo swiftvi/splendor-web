@@ -37,6 +37,7 @@ import {
 import { useDeviceLayout } from '../utils/device';
 import { MobileTopBar } from './MobileHud';
 import { AudioControllerButton } from './AudioController';
+import { QualityControllerButton } from './QualityController';
 import { useActiveDockImpacts } from './CelebrationOverlay';
 import { GemCutIcon, TabletopCardPlaque } from './GemBadge';
 import {
@@ -1855,6 +1856,8 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
             className="hud-glass rounded-full p-1 flex items-center gap-0.5 whitespace-nowrap"
           >
             <CameraPresetButton />
+
+            <QualityControllerButton />
 
             <AudioControllerButton />
 

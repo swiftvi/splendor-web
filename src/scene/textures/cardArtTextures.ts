@@ -343,20 +343,61 @@ const v2TexCache = new Map<string, THREE.CanvasTexture>();
 const v2PbrCache = new Map<string, PbrMapSet>();
 
 /**
- * Applies an industry-standard negative mipmap LOD bias (-0.65) to card, noble,
- * deck, and tally face materials so WebGL2 samples crisp high-resolution mip levels
- * rather than prematurely blending into soft lower-resolution mipmaps.
+ * Builds an upgraded `#include <map_fragment>` GLSL replacement combining:
+ * 1. Negative mipmap LOD bias so WebGL2 samples crisp high-resolution mip levels, and
+ * 2. Ringing-free 5-tap Contrast-Adaptive Sharpening (CAS-inspired, clamped strictly to
+ *    the local neighborhood [min, max]) so 512px oil paintings stay crisp & tactile on
+ *    4K displays without white/black halos around serif numerals or gold hairlines.
+ */
+function buildCrispMapFragmentGlsl(bias: number, sharpen: number): string {
+  const b = bias.toFixed(2);
+  if (sharpen <= 0.01) {
+    return `#ifdef USE_MAP
+	vec4 sampledDiffuseColor = texture2D( map, vMapUv, ${b} );
+	#ifdef DECODE_VIDEO_TEXTURE
+		sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
+	#endif
+	diffuseColor *= sampledDiffuseColor;
+#endif`;
+  }
+  const gain = (sharpen * 1.45).toFixed(3);
+  return `#ifdef USE_MAP
+	vec4 sampledDiffuseColor = texture2D( map, vMapUv, ${b} );
+	#ifdef DECODE_VIDEO_TEXTURE
+		sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
+	#endif
+	#if __VERSION__ >= 300
+		vec2 casTexel = vec2( 1.35 ) / vec2( textureSize( map, 0 ) );
+		vec3 casC = sampledDiffuseColor.rgb;
+		vec3 casN = texture2D( map, vMapUv + vec2( 0.0, -casTexel.y ), ${b} ).rgb;
+		vec3 casS = texture2D( map, vMapUv + vec2( 0.0,  casTexel.y ), ${b} ).rgb;
+		vec3 casW = texture2D( map, vMapUv + vec2( -casTexel.x, 0.0 ), ${b} ).rgb;
+		vec3 casE = texture2D( map, vMapUv + vec2(  casTexel.x, 0.0 ), ${b} ).rgb;
+		vec3 casMin = min( casC, min( min( casN, casS ), min( casW, casE ) ) );
+		vec3 casMax = max( casC, max( max( casN, casS ), max( casW, casE ) ) );
+		vec3 casAvg = 0.25 * ( casN + casS + casW + casE );
+		sampledDiffuseColor.rgb = clamp( casC + ( casC - casAvg ) * ${gain}, casMin, casMax );
+	#endif
+	diffuseColor *= sampledDiffuseColor;
+#endif`;
+}
+
+/**
+ * Applies negative mipmap LOD bias + ringing-free CAS micro-sharpening to card backs and
+ * noble portraits so 4K displays render print-sharp artwork & Chinese typography.
  * Shares a single customProgramCacheKey so zero extra GLSL shaders are compiled.
  */
 export function applyCrispMapLodBias<T extends THREE.MeshStandardMaterial>(
   mat: T,
   bias = getGpuProfile().mapLodBias,
+  sharpen = getGpuProfile().sharpenAmount,
 ): T {
-  const key = `crisp-map-lod-${bias.toFixed(2)}`;
+  const key = `crisp-map-lod-cas-v2-${bias.toFixed(2)}-${sharpen.toFixed(2)}`;
+  const mapChunk = buildCrispMapFragmentGlsl(bias, sharpen);
   mat.onBeforeCompile = (shader) => {
     shader.fragmentShader = shader.fragmentShader.replace(
-      'texture2D( map, vMapUv )',
-      `texture2D( map, vMapUv, ${bias.toFixed(2)} )`,
+      '#include <map_fragment>',
+      mapChunk,
     );
   };
   mat.customProgramCacheKey = () => key;
@@ -388,12 +429,14 @@ export function applyCardFrontGemShader<T extends THREE.MeshStandardMaterial>(
   bonus: GemColor,
   gemMaskMap: THREE.Texture,
   bias = getGpuProfile().mapLodBias,
+  sharpen = getGpuProfile().sharpenAmount,
 ): T {
   const optics = GEM_LAPIDARY_OPTICS[bonus];
   const normalBias = Math.min(-0.15, bias - 0.1);
-  const key = `card-front-gem-lapidary-v2-${bias.toFixed(2)}`;
+  const key = `card-front-gem-lapidary-v3-${bias.toFixed(2)}-${sharpen.toFixed(2)}`;
   const fireTintVec = new THREE.Vector3(...optics.fireTint);
   const paramsVec = new THREE.Vector2(optics.gain, optics.dispersion);
+  const mapChunk = buildCrispMapFragmentGlsl(bias, sharpen);
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGemFireTint = { value: fireTintVec };
@@ -408,10 +451,7 @@ uniform vec3 uGemFireTint;
 uniform vec2 uGemOptics;
 uniform sampler2D uGemMaskMap;`,
       )
-      .replace(
-        'texture2D( map, vMapUv )',
-        `texture2D( map, vMapUv, ${bias.toFixed(2)} )`,
-      )
+      .replace('#include <map_fragment>', mapChunk)
       .replace(
         'texture2D( normalMap, vNormalMapUv )',
         `texture2D( normalMap, vNormalMapUv, ${normalBias.toFixed(2)} )`,

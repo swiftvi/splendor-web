@@ -28,6 +28,7 @@ import {
 } from '../store/useGameStore';
 import { useDeviceLayout } from '../utils/device';
 import { AudioControllerButton } from './AudioController';
+import { QualityControllerButton } from './QualityController';
 import { GemCutIcon, TABLETOP_CARD_ENAMEL, TabletopGemChip } from './GemBadge';
 import { PlayerAvatar } from './PlayerAvatar';
 import { VoiceControllerButton } from './VoiceController';
@@ -373,6 +374,7 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
             className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
           >
             <MobileCameraButton compact />
+            <QualityControllerButton compact />
             <AudioControllerButton />
             <VoiceControllerButton />
             <button
@@ -470,6 +472,7 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
             className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
           >
             <MobileCameraButton compact />
+            <QualityControllerButton compact />
             <AudioControllerButton />
             <VoiceControllerButton />
             <button

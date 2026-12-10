@@ -1,6 +1,6 @@
 # 璀璨宝石 - Splendor 3D (Web)
 
-基于 **React 19 + TypeScript + Three.js (React Three Fiber) + Tailwind CSS + Zustand + WebSocket / WebRTC** 构建的文艺复兴 3D 桌面版《璀璨宝石》（Splendor）。
+基于 **React 19 + TypeScript + Three.js (React Three Fiber) + Tailwind CSS + Zustand + WebSocket** 构建的文艺复兴 3D 桌面版《璀璨宝石》（Splendor）。
 
 ## 核心特性
 
@@ -10,7 +10,7 @@
   - 采用硬件 CSPRNG 128-bit 种子驱动的 `xoshiro128**` 与无偏 Fisher-Yates 洗牌算法。
 - **多种对局模式与实时联机 (`server/` & `src/transport/`)**：
   - 支持 **2-4 人本地人机对弈**、**2-4 人同机多人轮换**（自定义昵称与一键随机昵称），以及 **在线房间联机**（WebSocket 权威状态同步、自定义目标分、玩家实时 RTT 延迟显示）。
-  - 内置轻量化 **WebRTC 联机语音**（支持独立静音与调节每位玩家音量、防回声与啸叫抑制）。
+  - 内置轻量化 **服务器中转 WebSocket 联机语音**（全员直连 `/ws` 二进制 IMA-ADPCM 转发，无 P2P NAT 穿透失败；支持独立静音与调节每位玩家音量、硬件回声消除与防啸叫保护）。
 - **文艺复兴 3D 桌面与高频性能优化 (`src/scene/`)**：
   - 按需渲染调度（静置 GPU 渲染 0 次/秒）、实例化筹码、AVIF 高压缩卡面与古董胡桃木 PBR 贴图、真实折射刻面宝石高光与自定义阴影贴图。
   - 自托管本地 `Cinzel` 可变字体 + 跨平台中文字体栈（无外部字体阻塞）、真实录音陶瓷筹码与金属硬币音效（空闲懒加载）。
@@ -37,10 +37,10 @@ pnpm dev
 
 ```bash
 pnpm build
-pnpm start
+pnpm start:server
 ```
 
-支持通过环境变量配置监听端口与地址：`PORT=5173 HOST=0.0.0.0 pnpm start`。
+支持通过环境变量配置监听端口与地址：`PORT=5173 HOST=0.0.0.0 pnpm start:server`。
 
 ### 4. 运行单元测试
 

@@ -222,6 +222,9 @@ export function VoiceControllerButton() {
                   <span className="font-display text-[13px] font-bold tracking-[0.08em] text-[#f3ead8] leading-none">
                     联机语音
                   </span>
+                  <span className="text-[9.5px] px-1.5 py-[1px] rounded-full bg-white/[0.06] border border-[#d6b873]/25 text-[#c8b894] leading-tight">
+                    服务器中转
+                  </span>
                 </div>
 
                 {voiceJoined ? (

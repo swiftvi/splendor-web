@@ -17,16 +17,18 @@ import {
   RoomSnapshot,
   SeatVoiceState,
   ServerMessage,
-  VoiceSignalPayload,
   normalizeRoomCode,
   sanitizePlayerName,
 } from '../src/transport/multiplayerProtocol';
+import { wrapServerVoiceRelayPacket } from '../src/audio/voiceCodec';
 
 export interface ClientConnection {
   readonly id: string;
   send(message: ServerMessage): void;
-  /** Optional zero-copy fast path for pre-serialized broadcast payloads */
+  /** Optional zero-copy fast path for pre-serialized JSON broadcast payloads */
   sendRaw?(serialized: string): void;
+  /** Binary fast path for server-relayed voice audio packets (zero JSON/base64 overhead) */
+  sendBinary?(payload: Uint8Array): void;
 }
 
 interface InternalSeat {
@@ -136,9 +138,6 @@ export class RoomManager {
         return;
       case 'VOICE_STATE':
         this.handleVoiceState(conn, msg.joined, msg.muted);
-        return;
-      case 'VOICE_SIGNAL':
-        this.handleVoiceSignal(conn, msg.targetPlayerId, msg.signal);
         return;
       default:
         conn.send({ type: 'ERROR', message: '未知联机指令' });
@@ -539,23 +538,30 @@ export class RoomManager {
     this.broadcastVoiceRoster(ctx.room);
   }
 
-  private handleVoiceSignal(
-    conn: ClientConnection,
-    targetPlayerId: string,
-    signal: VoiceSignalPayload,
-  ): void {
+  /**
+   * Relays an authenticated binary voice audio frame directly to all other
+   * connected, voice-joined human seats in the exact same room.
+   * Zero P2P NAT failures, zero JSON serialization, and strict room/mute isolation.
+   */
+  handleVoiceBinary(conn: ClientConnection, frame: Uint8Array): void {
     const ctx = this.getConnContext(conn);
     if (!ctx) return;
-    if (!targetPlayerId || targetPlayerId === ctx.seat.playerId) return;
-    const target = ctx.room.seats.find(
-      (s) => s.playerId === targetPlayerId && s.type === 'human' && s.connection,
-    );
-    if (!target || !target.connection) return;
-    target.connection.send({
-      type: 'VOICE_SIGNAL',
-      fromPlayerId: ctx.seat.playerId,
-      signal,
-    });
+    if (!ctx.seat.voiceJoined || ctx.seat.voiceMuted) return;
+
+    const relayed = wrapServerVoiceRelayPacket(ctx.seat.playerId, frame);
+    if (!relayed) return;
+
+    for (const seat of ctx.room.seats) {
+      if (
+        seat.type !== 'human' ||
+        seat.playerId === ctx.seat.playerId ||
+        !seat.voiceJoined ||
+        !seat.connection?.sendBinary
+      ) {
+        continue;
+      }
+      seat.connection.sendBinary(relayed);
+    }
   }
 
   private handleLeaveRoom(conn: ClientConnection): void {

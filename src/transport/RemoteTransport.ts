@@ -12,7 +12,6 @@ import {
   RoomSnapshot,
   SeatVoiceState,
   ServerMessage,
-  VoiceSignalPayload,
   normalizeRoomCode,
 } from './multiplayerProtocol';
 
@@ -81,7 +80,7 @@ export interface RemoteTransportCallbacks {
   onRoomUpdate: (room: RoomSnapshot) => void;
   onLatencyUpdate: (latencies: Record<string, number | null>, localRttMs: number | null) => void;
   onVoiceRoster?: (states: Record<string, SeatVoiceState>) => void;
-  onVoiceSignal?: (fromPlayerId: string, signal: VoiceSignalPayload) => void;
+  onVoiceFrame?: (packet: Uint8Array) => void;
   onGameState: (game: GameState) => void;
   onRoomLeft: () => void;
   onError: (message: string) => void;
@@ -237,8 +236,21 @@ export class RemoteTransport implements GameTransport {
     this.send({ type: 'VOICE_STATE', joined, muted });
   }
 
-  sendVoiceSignal(targetPlayerId: string, signal: VoiceSignalPayload): void {
-    this.send({ type: 'VOICE_SIGNAL', targetPlayerId, signal });
+  /**
+   * Sends a compact binary voice audio frame directly to the server for room relay.
+   * Never queues into the JSON outbox and drops cleanly if socket backpressure builds up,
+   * ensuring voice traffic never delays gameplay actions.
+   */
+  sendVoiceFrame(packet: Uint8Array): void {
+    if (
+      this.disposed ||
+      !this.ws ||
+      this.ws.readyState !== WebSocket.OPEN ||
+      this.ws.bufferedAmount > 32_768
+    ) {
+      return;
+    }
+    this.ws.send(packet);
   }
 
   leaveRoom(): void {
@@ -279,6 +291,7 @@ export class RemoteTransport implements GameTransport {
     }
 
     const ws = new WebSocket(this.wsUrl);
+    ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
     ws.addEventListener('open', () => {
@@ -307,6 +320,18 @@ export class RemoteTransport implements GameTransport {
 
     ws.addEventListener('message', (event) => {
       if (this.disposed || this.ws !== ws) return;
+      if (event.data instanceof ArrayBuffer) {
+        this.callbacks.onVoiceFrame?.(new Uint8Array(event.data));
+        return;
+      }
+      if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
+        void event.data.arrayBuffer().then((buf) => {
+          if (!this.disposed && this.ws === ws) {
+            this.callbacks.onVoiceFrame?.(new Uint8Array(buf));
+          }
+        });
+        return;
+      }
       const rawText = String(event.data);
       try {
         const msg = JSON.parse(rawText) as ServerMessage;
@@ -421,9 +446,6 @@ export class RemoteTransport implements GameTransport {
         break;
       case 'VOICE_ROSTER':
         this.callbacks.onVoiceRoster?.(msg.states);
-        break;
-      case 'VOICE_SIGNAL':
-        this.callbacks.onVoiceSignal?.(msg.fromPlayerId, msg.signal);
         break;
       case 'ROOM_JOINED': {
         const mySeat = msg.room.seats[msg.seatIndex];

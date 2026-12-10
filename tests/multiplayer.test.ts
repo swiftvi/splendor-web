@@ -10,13 +10,19 @@ import {
 import { RoomManager, type ClientConnection } from '../server/roomManager';
 import { attachMultiplayerWebSocket } from '../server/wsBridge';
 import {
-  isSameHostCandidatePair,
-  tuneOpusSdp,
-} from '../src/audio/voiceEngine';
+  VOICE_FRAME_SAMPLES,
+  VOICE_SAMPLE_RATE,
+  computeFrameRms,
+  decodeVoiceFrame,
+  downsampleTo16k,
+  encodeVoiceFrame,
+  wrapServerVoiceRelayPacket,
+} from '../src/audio/voiceCodec';
 import type { ServerMessage } from '../src/transport/multiplayerProtocol';
 
 function createMockClient(id: string) {
   const messages: ServerMessage[] = [];
+  const binaryFrames: Uint8Array[] = [];
   const conn: ClientConnection = {
     id,
     send(msg) {
@@ -25,10 +31,14 @@ function createMockClient(id: string) {
     sendRaw(serialized) {
       messages.push(JSON.parse(serialized) as ServerMessage);
     },
+    sendBinary(payload) {
+      binaryFrames.push(new Uint8Array(payload));
+    },
   };
   return {
     conn,
     messages,
+    binaryFrames,
     last<T extends ServerMessage['type']>(type: T) {
       for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
@@ -360,55 +370,112 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     }
   });
 
-  it('broadcasts room voice roster, relays room-scoped WebRTC signals, and clears voice on disconnect', () => {
+  it('encodes/decodes 16kHz IMA-ADPCM voice frames cleanly and downsamples continuously across chunk boundaries', () => {
+    // 1. Speech-like 440Hz + 880Hz signal @ 16 kHz (640 samples = 40 ms)
+    const pcm = new Float32Array(VOICE_FRAME_SAMPLES);
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / VOICE_SAMPLE_RATE;
+      pcm[i] = 0.35 * Math.sin(2 * Math.PI * 440 * t) + 0.15 * Math.sin(2 * Math.PI * 880 * t);
+    }
+
+    const uplink = encodeVoiceFrame(pcm, 77);
+    // 8-byte header + ceil(639 / 2) = 328 bytes total (~8.2 KB/s @ 25 fps)
+    expect(uplink.byteLength).toBe(328);
+
+    const wrapped = wrapServerVoiceRelayPacket('p1', uplink);
+    expect(wrapped).not.toBeNull();
+    const decoded = decodeVoiceFrame(wrapped!);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.fromPlayerId).toBe('p1');
+    expect(decoded!.seq).toBe(77);
+    expect(decoded!.samples.length).toBe(VOICE_FRAME_SAMPLES);
+    expect(Math.abs(decoded!.rms - computeFrameRms(pcm))).toBeLessThan(0.01);
+
+    // Verify high speech SNR (> 24 dB)
+    let signalPow = 0;
+    let errPow = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      signalPow += pcm[i] * pcm[i];
+      const d = pcm[i] - decoded!.samples[i];
+      errPow += d * d;
+    }
+    const snrDb = 10 * Math.log10(signalPow / Math.max(errPow, 1e-12));
+    expect(snrDb).toBeGreaterThan(24);
+
+    // 2. Phase-continuous streaming downsample across 3 x 1024-sample chunks @ 48 kHz -> exact 1024 samples @ 16 kHz
+    const state48 = { lpY: 0, phase: 0, prevSample: 0 };
+    let total48Out = 0;
+    for (let c = 0; c < 3; c++) {
+      const chunk = new Float32Array(1024);
+      for (let i = 0; i < chunk.length; i++) {
+        chunk[i] = Math.sin((2 * Math.PI * 300 * (c * 1024 + i)) / 48000);
+      }
+      total48Out += downsampleTo16k(chunk, 48000, state48).length;
+    }
+    expect(total48Out).toBe(1024);
+
+    // 3. Reject malformed packets cleanly
+    expect(wrapServerVoiceRelayPacket('p1', new Uint8Array([0x00, 0x01, 0x02]))).toBeNull();
+    expect(decodeVoiceFrame(new Uint8Array([0x56, 0x99, 1, 65, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull();
+  });
+
+  it('relays server-mediated binary voice packets strictly within room & joined/unmuted seats and clears on disconnect', () => {
     const manager = new RoomManager({ aiDelayMs: 10 });
     const host = createMockClient('c1');
-    const guest = createMockClient('c2');
-    const outsider = createMockClient('c3');
+    const guestJoinedVoice = createMockClient('c2');
+    const guestNoVoice = createMockClient('c3');
+    const outsider = createMockClient('c4');
 
     manager.handleMessage(host.conn, { type: 'CREATE_ROOM', name: '房主' });
     const roomCode = host.last('ROOM_JOINED')!.room.roomCode;
-    manager.handleMessage(guest.conn, {
+    manager.handleMessage(guestJoinedVoice.conn, {
       type: 'JOIN_ROOM',
       roomCode,
-      name: '访客',
+      name: '访客甲',
+    });
+    manager.handleMessage(guestNoVoice.conn, {
+      type: 'JOIN_ROOM',
+      roomCode,
+      name: '访客乙',
     });
     manager.handleMessage(outsider.conn, { type: 'CREATE_ROOM', name: '别房' });
 
-    // Host joins voice -> roster broadcast to both room seats
-    manager.handleMessage(host.conn, {
-      type: 'VOICE_STATE',
-      joined: true,
-      muted: false,
-    });
-    expect(guest.last('VOICE_ROSTER')?.states['p1']).toEqual({
+    // Host (p1) & Guest1 (p2) join voice; Guest2 (p3) stays out of voice; Outsider joins voice in another room
+    manager.handleMessage(host.conn, { type: 'VOICE_STATE', joined: true, muted: false });
+    manager.handleMessage(guestJoinedVoice.conn, { type: 'VOICE_STATE', joined: true, muted: false });
+    manager.handleMessage(outsider.conn, { type: 'VOICE_STATE', joined: true, muted: false });
+
+    expect(guestJoinedVoice.last('VOICE_ROSTER')?.states['p1']).toEqual({
       joined: true,
       muted: false,
     });
 
-    // Host sends SDP offer to guest (p2) -> relayed cleanly to guest only
-    manager.handleMessage(host.conn, {
-      type: 'VOICE_SIGNAL',
-      targetPlayerId: 'p2',
-      signal: { kind: 'offer', sdp: 'v=0-mock-sdp' },
-    });
-    expect(guest.last('VOICE_SIGNAL')).toEqual({
-      type: 'VOICE_SIGNAL',
-      fromPlayerId: 'p1',
-      signal: { kind: 'offer', sdp: 'v=0-mock-sdp' },
-    });
+    // Host sends binary voice frame -> relayed ONLY to guestJoinedVoice (p2)
+    const pcm = new Float32Array(VOICE_FRAME_SAMPLES).fill(0.2);
+    const frame = encodeVoiceFrame(pcm, 12);
+    manager.handleVoiceBinary(host.conn, frame);
 
-    // Outsider cannot relay signals into another room
-    manager.handleMessage(outsider.conn, {
-      type: 'VOICE_SIGNAL',
-      targetPlayerId: 'p2',
-      signal: { kind: 'offer', sdp: 'v=0-evil' },
-    });
-    expect(guest.last('VOICE_SIGNAL')?.fromPlayerId).toBe('p1');
+    expect(host.binaryFrames.length).toBe(0); // never echoes back to sender
+    expect(guestJoinedVoice.binaryFrames.length).toBe(1);
+    expect(guestNoVoice.binaryFrames.length).toBe(0); // not voice-joined
+    expect(outsider.binaryFrames.length).toBe(0); // different room
+
+    const decoded = decodeVoiceFrame(guestJoinedVoice.binaryFrames[0]);
+    expect(decoded?.fromPlayerId).toBe('p1');
+    expect(decoded?.seq).toBe(12);
+
+    // Host mutes mic -> server drops any stray binary voice packets
+    manager.handleMessage(host.conn, { type: 'VOICE_STATE', joined: true, muted: true });
+    manager.handleVoiceBinary(host.conn, encodeVoiceFrame(pcm, 13));
+    expect(guestJoinedVoice.binaryFrames.length).toBe(1);
+
+    // Outsider cannot inject binary voice into host's room
+    manager.handleVoiceBinary(outsider.conn, encodeVoiceFrame(pcm, 99));
+    expect(guestJoinedVoice.binaryFrames.length).toBe(1);
 
     // Host disconnects -> voice state cleared automatically and broadcast
     manager.handleDisconnect(host.conn);
-    expect(guest.last('VOICE_ROSTER')?.states['p1']).toEqual({
+    expect(guestJoinedVoice.last('VOICE_ROSTER')?.states['p1']).toEqual({
       joined: false,
       muted: false,
     });
@@ -416,51 +483,104 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     manager.dispose();
   });
 
-  it('tunes Opus SDP cleanly for mono speech without CoreAudio-conflicting rate overrides', () => {
-    const rawSdp = [
-      'v=0',
-      'm=audio 9 UDP/TLS/RTP/SAVPF 111 0',
-      'a=rtpmap:111 opus/48000/2',
-      'a=fmtp:111 minptime=10;stereo=1',
-      '',
-    ].join('\r\n');
+  it('relays real binary voice packets end-to-end over WebSocket (/ws) with sub-50ms latency', async () => {
+    const server: HttpServer = createServer();
+    attachMultiplayerWebSocket(server, '/ws');
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
 
-    const tuned = tuneOpusSdp(rawSdp);
-    expect(tuned).toContain('a=fmtp:111 ');
-    expect(tuned).toContain('stereo=0');
-    expect(tuned).toContain('sprop-stereo=0');
-    expect(tuned).toContain('useinbandfec=1');
-    expect(tuned).toContain('maxaveragebitrate=40000');
-    // Must NOT override native capture/playback rates or disable DTX forcibly
-    expect(tuned).not.toContain('maxplaybackrate');
-    expect(tuned).not.toContain('sprop-maxcapturerate');
-    expect(tuned).not.toContain('usedtx=0');
-  });
+    const connectWs = () =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+          perMessageDeflate: false,
+        });
+        ws.once('open', () => resolve(ws));
+        ws.once('error', reject);
+      });
 
-  it('detects same-machine ICE host candidate pairs without false-positiving shared home NAT routers', () => {
-    // Identical LAN host IP or loopback => same computer (mute loopback to prevent Larsen howling)
-    expect(
-      isSameHostCandidatePair('192.168.1.42', '192.168.1.42', 'host', 'host'),
-    ).toBe(true);
-    expect(isSameHostCandidatePair('127.0.0.1', '::1', 'host', 'host')).toBe(true);
-    expect(
-      isSameHostCandidatePair('::ffff:192.168.1.42', '192.168.1.42', 'host', 'host'),
-    ).toBe(true);
-    expect(
-      isSameHostCandidatePair('fe80::1%en0', 'fe80::1%en1', 'host', 'host'),
-    ).toBe(true);
+    const waitJsonMsg = <T extends ServerMessage['type']>(
+      ws: WebSocket,
+      type: T,
+    ) =>
+      new Promise<Extract<ServerMessage, { type: T }>>((resolve) => {
+        const onMsg = (raw: WebSocket.RawData, isBinary: boolean) => {
+          if (isBinary) return;
+          const parsed = JSON.parse(raw.toString('utf8')) as ServerMessage;
+          if (parsed.type === type) {
+            ws.off('message', onMsg);
+            resolve(parsed as Extract<ServerMessage, { type: T }>);
+          }
+        };
+        ws.on('message', onMsg);
+      });
 
-    // Different devices on the same home Wi-Fi => distinct LAN host IPs => NOT same device
-    expect(
-      isSameHostCandidatePair('192.168.1.42', '192.168.1.88', 'host', 'host'),
-    ).toBe(false);
+    const waitBinaryMsg = (ws: WebSocket) =>
+      new Promise<Uint8Array>((resolve) => {
+        const onMsg = (raw: WebSocket.RawData, isBinary: boolean) => {
+          if (!isBinary) return;
+          ws.off('message', onMsg);
+          const buf = Buffer.isBuffer(raw)
+            ? raw
+            : Array.isArray(raw)
+              ? Buffer.concat(raw)
+              : Buffer.from(raw);
+          resolve(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+        };
+        ws.on('message', onMsg);
+      });
 
-    // Different devices behind the same home NAT sharing a public srflx/relay IP => NOT same device
-    expect(
-      isSameHostCandidatePair('203.0.113.9', '203.0.113.9', 'srflx', 'srflx'),
-    ).toBe(false);
-    expect(
-      isSameHostCandidatePair('198.51.100.2', '198.51.100.2', 'relay', 'relay'),
-    ).toBe(false);
+    const ws1 = await connectWs();
+    const ws2 = await connectWs();
+    try {
+      const joined1P = waitJsonMsg(ws1, 'ROOM_JOINED');
+      ws1.send(JSON.stringify({ type: 'CREATE_ROOM', name: '语音房主' }));
+      const joined1 = await joined1P;
+
+      const joined2P = waitJsonMsg(ws2, 'ROOM_JOINED');
+      ws2.send(
+        JSON.stringify({
+          type: 'JOIN_ROOM',
+          roomCode: joined1.room.roomCode,
+          name: '语音访客',
+        }),
+      );
+      await joined2P;
+
+      // Both players join server-relayed voice
+      const roster1P = waitJsonMsg(ws1, 'VOICE_ROSTER');
+      ws1.send(JSON.stringify({ type: 'VOICE_STATE', joined: true, muted: false }));
+      await roster1P;
+
+      const roster2P = waitJsonMsg(ws1, 'VOICE_ROSTER');
+      ws2.send(JSON.stringify({ type: 'VOICE_STATE', joined: true, muted: false }));
+      const roster2 = await roster2P;
+      expect(roster2.states['p2']).toEqual({ joined: true, muted: false });
+
+      // Client 1 sends a real binary voice frame -> Client 2 receives relayed binary packet
+      const pcm = new Float32Array(VOICE_FRAME_SAMPLES);
+      for (let i = 0; i < pcm.length; i++) {
+        pcm[i] = 0.4 * Math.sin((2 * Math.PI * 500 * i) / VOICE_SAMPLE_RATE);
+      }
+      const uplink = encodeVoiceFrame(pcm, 42);
+
+      const t0 = performance.now();
+      const recvP = waitBinaryMsg(ws2);
+      ws1.send(uplink, { binary: true });
+      const relayed = await recvP;
+      const relayMs = performance.now() - t0;
+
+      const decoded = decodeVoiceFrame(relayed);
+      expect(decoded).not.toBeNull();
+      expect(decoded!.fromPlayerId).toBe('p1');
+      expect(decoded!.seq).toBe(42);
+      expect(decoded!.samples.length).toBe(VOICE_FRAME_SAMPLES);
+      expect(decoded!.rms).toBeGreaterThan(0.2);
+      expect(relayMs).toBeLessThan(50);
+    } finally {
+      ws1.close();
+      ws2.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

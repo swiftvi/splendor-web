@@ -483,7 +483,7 @@ export interface GameStoreState {
   localSeatIndex: number | null;
   localRttMs: number | null;
   roomLatencies: Record<string, number | null>;
-  /** Lightweight P2P WebRTC voice chat state */
+  /** Lightweight server-relayed WebSocket binary voice chat state */
   voiceJoined: boolean;
   voiceSelfMuted: boolean;
   voiceListenOnly: boolean;
@@ -876,23 +876,25 @@ export const useGameStore = create<GameStoreState>((set, get) => {
   // Sync lightweight VoiceEngine state into Zustand (fires strictly on join/mute/speaking flips)
   voiceEngine.subscribe((snap) => {
     set((prev) => {
+      const prevPrefs = prev?.voicePeerPrefs ?? {};
+      const prevAutoMuted = prev?.voiceAutoMutedIds ?? {};
       // Sync any auto-muted peer (same-device loopback / howling guard) into HUD peerPrefs immediately
-      let nextPrefs = prev.voicePeerPrefs;
+      let nextPrefs = prevPrefs;
       for (const peerId of Object.keys(snap.autoMutedPeerIds)) {
         const existing = nextPrefs[peerId];
         if (!existing || !existing.muted) {
-          if (nextPrefs === prev.voicePeerPrefs) {
-            nextPrefs = { ...prev.voicePeerPrefs };
+          if (nextPrefs === prevPrefs) {
+            nextPrefs = { ...prevPrefs };
           }
           const enginePref = voiceEngine.getPeerPref(peerId);
           nextPrefs[peerId] = { ...enginePref, muted: true };
         }
       }
       // When leaving voice, restore any peer that was solely auto-muted back to its voiceEngine pref
-      if (!snap.joined && Object.keys(prev.voiceAutoMutedIds).length > 0) {
-        for (const autoId of Object.keys(prev.voiceAutoMutedIds)) {
-          if (nextPrefs === prev.voicePeerPrefs) {
-            nextPrefs = { ...prev.voicePeerPrefs };
+      if (!snap.joined && Object.keys(prevAutoMuted).length > 0) {
+        for (const autoId of Object.keys(prevAutoMuted)) {
+          if (nextPrefs === prevPrefs) {
+            nextPrefs = { ...prevPrefs };
           }
           nextPrefs[autoId] = voiceEngine.getPeerPref(autoId);
         }
@@ -964,7 +966,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         voiceEngine.configureSession(
           room.roomCode,
           mySeat?.playerId ?? null,
-          (targetId, signal) => remote.sendVoiceSignal(targetId, signal),
+          (frame) => remote.sendVoiceFrame(frame),
           (joined, muted) => remote.sendVoiceState(joined, muted),
         );
         voiceEngine.syncPeersWithRoster(voiceStates);
@@ -1019,8 +1021,8 @@ export const useGameStore = create<GameStoreState>((set, get) => {
             : null,
         }));
       },
-      onVoiceSignal: (fromPlayerId, signal) => {
-        void voiceEngine.handleSignal(fromPlayerId, signal);
+      onVoiceFrame: (packet) => {
+        voiceEngine.handleIncomingFrame(packet);
       },
       onLatencyUpdate: (latencies, localRttMs) => {
         set((prev) => {

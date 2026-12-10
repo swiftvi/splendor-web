@@ -73,9 +73,31 @@ export function attachMultiplayerWebSocket(
           ws.send(serialized);
         }
       },
+      sendBinary(payload: Uint8Array) {
+        // Backpressure guard: drop voice packets for congested sockets so slow listeners
+        // never bloat server memory or stall real-time board game actions.
+        if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65_536) {
+          ws.send(payload, { binary: true });
+        }
+      },
     };
 
-    ws.on('message', (raw) => {
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        let bytes: Uint8Array;
+        if (raw instanceof Uint8Array) {
+          bytes = raw;
+        } else if (Array.isArray(raw)) {
+          bytes = Buffer.concat(raw);
+        } else if (raw instanceof ArrayBuffer) {
+          bytes = new Uint8Array(raw);
+        } else {
+          return;
+        }
+        roomManager.handleVoiceBinary(conn, bytes);
+        return;
+      }
+
       try {
         const text = typeof raw === 'string' ? raw : raw.toString('utf8');
         const parsed = JSON.parse(text) as ClientMessage;

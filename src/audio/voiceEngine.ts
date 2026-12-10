@@ -1,8 +1,13 @@
-import type {
-  SeatVoiceState,
-  VoiceSignalPayload,
-} from '../transport/multiplayerProtocol';
+import type { SeatVoiceState } from '../transport/multiplayerProtocol';
 import { bgmPlayer } from './bgmPlayer';
+import {
+  VOICE_FRAME_SAMPLES,
+  VOICE_SAMPLE_RATE,
+  computeFrameRms,
+  decodeVoiceFrame,
+  downsampleTo16k,
+  encodeVoiceFrame,
+} from './voiceCodec';
 
 export interface PeerAudioPref {
   volume: number; // 0..1
@@ -22,139 +27,71 @@ export interface VoiceEngineSnapshot {
   autoMutedPeerIds: Record<string, 'same-device' | 'howling'>;
 }
 
-interface PeerEntry {
+interface RemotePeerPlayback {
   playerId: string;
-  pc: RTCPeerConnection;
-  audioEl: HTMLAudioElement;
-  pendingIce: RTCIceCandidateInit[];
-  remoteDescSet: boolean;
+  gainNode: GainNode;
+  nextPlayTime: number;
+  lastPacketAt: number;
   lastVoiceAt: number;
-  fadeTimer: ReturnType<typeof setInterval> | null;
-  fadeProgress: number; // 0..1 smooth anti-pop ramp
+  lastRms: number;
   howlingTicks: number;
-  sameHostChecked: boolean;
 }
 
-type SignalSender = (targetPlayerId: string, signal: VoiceSignalPayload) => void;
+type FrameSender = (packet: Uint8Array) => void;
 type VoiceStateSender = (joined: boolean, muted: boolean) => void;
 type SnapshotListener = (snapshot: VoiceEngineSnapshot) => void;
 
-const AUDIO_SINK_ID = 'splendor-voice-audio-sink';
-const SAME_HOST_CHANNEL = 'splendor-voice-same-host-v1';
-const SPEECH_BITRATE_BPS = 40_000;
-const VAD_AUDIO_LEVEL_THRESHOLD = 0.024;
-const VAD_HOLD_MS = 340;
-// Sustained simultaneous near-clipping energy on both local mic & remote playback => acoustic Larsen howling
-const HOWLING_LEVEL_THRESHOLD = 0.36;
-const HOWLING_TRIP_TICKS = 4; // ~480ms sustained dual-end saturation
+const AUDIO_SINK_ID = 'splendor-voice-relay-audio-sink';
+const SAME_HOST_CHANNEL = 'splendor-voice-same-host-v2';
 
-function buildRtcConfig(): RTCConfiguration {
-  const iceServers: RTCIceServer[] = [
-    {
-      urls: [
-        'stun:stun.qq.com:3478',
-        'stun:stun.miwifi.com:3478',
-        'stun:stun.cloudflare.com:3478',
-        'stun:stun.l.google.com:19302',
-      ],
-    },
-  ];
+// Speech VAD & bandwidth-saving DTX thresholds
+const MIC_VAD_OPEN_RMS = 0.011;
+const MIC_VAD_HOLD_MS = 380;
+const REMOTE_SPEAKING_RMS = 0.015;
+const REMOTE_SPEAKING_HOLD_MS = 340;
 
-  const turnUrl = import.meta.env.VITE_TURN_URL as string | undefined;
-  if (turnUrl) {
-    const turnEntry: RTCIceServer = { urls: turnUrl };
-    const turnUser = import.meta.env.VITE_TURN_USER as string | undefined;
-    const turnCred = import.meta.env.VITE_TURN_CRED as string | undefined;
-    if (turnUser) turnEntry.username = turnUser;
-    if (turnCred) turnEntry.credential = turnCred;
-    iceServers.push(turnEntry);
+// Adaptive per-peer jitter buffer timing (smooth playback + low latency + anti-drift)
+const JITTER_TARGET_SEC = 0.06; // 60 ms playout cushion
+const JITTER_MAX_DRIFT_SEC = 0.24; // snap back if TCP stall queued >240ms
+const BURST_FADE_SAMPLES = 48; // 3 ms cosine fade-in on new speech burst (zero pop)
+
+// Acoustic feedback circuit breaker (sustained near-clipping on both local mic & remote speaker)
+const HOWLING_RMS_THRESHOLD = 0.34;
+const HOWLING_TRIP_TICKS = 4; // ~480 ms sustained dual-end saturation
+
+const CAPTURE_WORKLET_CODE = `
+class SplendorMicCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buf = new Float32Array(1024);
+    this._len = 0;
   }
-
-  return { iceServers, iceCandidatePoolSize: 2 };
-}
-
-const RTC_CONFIG: RTCConfiguration = buildRtcConfig();
-
-function upsertFmtpParam(params: string, key: string, value: string): string {
-  const re = new RegExp(`(^|;)${key}=[^;\\r\\n]*`);
-  if (re.test(params)) {
-    return params.replace(re, `$1${key}=${value}`);
-  }
-  return params.length > 0 ? `${params};${key}=${value}` : `${key}=${value}`;
-}
-
-/**
- * Clean conservative Opus SDP tuning (matches Meet/Discord Web defaults):
- * - Pure mono (`stereo=0;sprop-stereo=0`) + in-band FEC (`useinbandfec=1`)
- * - Gentle 40 kbps speech bitrate (~5 KB/s) without overriding native CoreAudio capture/playback rates
- *   or conflicting with macOS hardware VPIO echo cancellation.
- */
-export function tuneOpusSdp(sdp: string): string {
-  const opusPtMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
-  if (!opusPtMatch) return sdp;
-  const pt = opusPtMatch[1];
-
-  const applyParams = (raw: string): string => {
-    let next = raw.trim();
-    next = upsertFmtpParam(next, 'stereo', '0');
-    next = upsertFmtpParam(next, 'sprop-stereo', '0');
-    next = upsertFmtpParam(next, 'useinbandfec', '1');
-    next = upsertFmtpParam(next, 'maxaveragebitrate', String(SPEECH_BITRATE_BPS));
-    return next;
-  };
-
-  const fmtpRe = new RegExp(`(a=fmtp:${pt}\\s+)([^\\r\\n]*)`);
-  if (fmtpRe.test(sdp)) {
-    return sdp.replace(fmtpRe, (_match, prefix: string, params: string) => {
-      return `${prefix}${applyParams(params)}`;
-    });
-  }
-
-  const rtpmapRe = new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000[^\\r\\n]*\\r?\\n)`, 'i');
-  return sdp.replace(rtpmapRe, `$1a=fmtp:${pt} ${applyParams('minptime=10')}\r\n`);
-}
-
-/** Returns true when two ICE host candidates point to the exact same local IP address (same computer) */
-export function isSameHostCandidatePair(
-  localAddress: string | undefined,
-  remoteAddress: string | undefined,
-  localType?: string,
-  remoteType?: string,
-): boolean {
-  if (!localAddress || !remoteAddress) return false;
-  const normalize = (raw: string) =>
-    raw
-      .trim()
-      .toLowerCase()
-      .replace(/^\[|\]$/g, '')
-      .replace(/%.*$/, '')
-      .replace(/^::ffff:/, '');
-  const normA = normalize(localAddress);
-  const normB = normalize(remoteAddress);
-  if (!normA || !normB) return false;
-  if (normA === normB) {
-    // Ignore public relay/srflx matches (e.g. two different devices behind the same home NAT router)
-    if (
-      localType === 'srflx' ||
-      remoteType === 'srflx' ||
-      localType === 'relay' ||
-      remoteType === 'relay'
-    ) {
-      return false;
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0]) return true;
+    const ch = input[0];
+    for (let i = 0; i < ch.length; i++) {
+      this._buf[this._len++] = ch[i];
+      if (this._len >= this._buf.length) {
+        const out = this._buf;
+        this.port.postMessage(out, [out.buffer]);
+        this._buf = new Float32Array(1024);
+        this._len = 0;
+      }
     }
     return true;
   }
-  const isLoopback = (addr: string) =>
-    addr === '127.0.0.1' || addr === '::1' || addr === 'localhost';
-  return isLoopback(normA) && isLoopback(normB);
 }
+registerProcessor('splendor-mic-capture', SplendorMicCaptureProcessor);
+`;
 
-function clamp01(v: number): number {
-  return Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.85));
+function clampVolume(v: number): number {
+  if (!Number.isFinite(v)) return 0.85;
+  return Math.max(0, Math.min(1, v));
 }
 
 function getOrCreateAudioSink(): HTMLElement | null {
-  if (typeof document === 'undefined' || !document.body) return null;
+  if (typeof document === 'undefined') return null;
   let sink = document.getElementById(AUDIO_SINK_ID);
   if (!sink) {
     sink = document.createElement('div');
@@ -170,53 +107,68 @@ function getOrCreateAudioSink(): HTMLElement | null {
   return sink;
 }
 
-interface SameHostMsg {
-  kind: 'HELLO' | 'BYE';
-  roomCode: string;
-  playerId: string;
-  tabId: string;
-}
-
 /**
- * Lightweight, anti-howling P2P WebRTC Voice Engine for 2-4 player Splendor rooms:
- * 1. Standard W3C getUserMedia constraints ONLY (`echoCancellation`, `noiseSuppression`,
- *    `autoGainControl`) — avoids macOS CoreAudio VPIO double-processing & sample-rate screeching!
- * 2. Zero Web Audio AudioContext tap on mic or remote tracks; remote <audio> mounted in DOM for 100% AEC3 reference.
- * 3. Instant Same-Machine Loopback Shield (BroadcastChannel across tabs + ICE host-IP check across
- *    Incognito / Safari) prevents instant MacBook speaker-to-mic Larsen howling ("鬼叫").
- * 4. Real-Time Anti-Howling Circuit Breaker protects even two separate devices placed side-by-side on speakerphone.
+ * 100% Server-Relayed WebSocket Binary Voice Engine.
+ *
+ * Replaces WebRTC P2P completely so voice works with 100% reliability behind ANY
+ * symmetric NAT, CG-NAT, carrier mobile network, or corporate firewall:
+ * - Zero RTCPeerConnection, zero STUN/ICE/SDP, zero UDP hole-punching failures.
+ * - Captures mono speech off-main-thread via AudioWorklet (with ScriptProcessor fallback)
+ *   using native hardware echoCancellation / noiseSuppression / autoGainControl.
+ * - Compresses 16 kHz mono voice with self-contained 40 ms IMA-ADPCM binary frames
+ *   (~8.2 KB/s while speaking, 0 B/s when silent/muted via DTX noise gate).
+ * - Routes per-peer GainNodes through a soft compressor into a MediaStreamAudioDestination
+ *   mounted on a hidden <audio> element so Chromium/Safari hardware AEC3 receives the
+ *   exact remote speaker reference stream (eliminating room echo & howling).
+ * - Preserves per-player volume (0-100%), individual mute, same-device loopback guard,
+ *   acoustic howling circuit breaker, and instant server-relay speaking indicators.
  */
-export class VoiceEngine {
+class ServerRelayedVoiceEngine {
   private roomCode: string | null = null;
-  private localPlayerId: string | null = null;
-  private tabId = `tab-${Math.random().toString(36).slice(2, 10)}`;
-  private sendSignal: SignalSender | null = null;
+  private selfPlayerId: string | null = null;
+  private sendVoiceFrame: FrameSender | null = null;
   private sendVoiceState: VoiceStateSender | null = null;
-  private listeners = new Set<SnapshotListener>();
 
   private joined = false;
   private selfMuted = false;
   private listenOnly = false;
   private error: string | null = null;
+  private joining = false;
+
+  private audioCtx: AudioContext | null = null;
+  private masterCompressor: DynamicsCompressorNode | null = null;
+  private outputDestNode: MediaStreamAudioDestinationNode | null = null;
+  private outputAudioEl: HTMLAudioElement | null = null;
+  private directSpeakerFallback = false;
 
   private localStream: MediaStream | null = null;
-  private localLastVoiceAt = 0;
-  private latestLocalLevel = 0;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private scriptNode: ScriptProcessorNode | null = null;
+  private silentSinkGain: GainNode | null = null;
+  private workletLoadedCtx = new WeakSet<AudioContext>();
 
-  private peers = new Map<string, PeerEntry>();
+  // Capture DSP & DTX state
+  private downsampleFilter = { lpY: 0, phase: 0, prevSample: 0 };
+  private pcmQueue = new Float32Array(VOICE_FRAME_SAMPLES * 4);
+  private pcmQueueLen = 0;
+  private txSeq = 0;
+  private lastLocalVoiceAt = 0;
+  private lastLocalRms = 0;
+  private wasTransmitting = false;
+
+  // Per-peer playback & preferences
+  private roster: Record<string, SeatVoiceState> = {};
   private peerPrefs = new Map<string, PeerAudioPref>();
-  private userUnmutedOverride = new Set<string>();
-  private sameHostPeerIds = new Set<string>();
-  private autoMutedPeerIds: Record<string, 'same-device' | 'howling'> = {};
-
+  private peers = new Map<string, RemotePeerPlayback>();
   private speakingIds: Record<string, boolean> = {};
-  private connectedPeerIds: Record<string, boolean> = {};
-  private peerStatuses: Record<string, PeerConnectionStatus> = {};
-  private latestRoster: Record<string, SeatVoiceState> = {};
+  private autoMutedPeers = new Map<string, 'same-device' | 'howling'>();
+  private userUnmutedOverrides = new Set<string>();
+  private sameDevicePeerIds = new Set<string>();
 
-  private sameHostChannel: BroadcastChannel | null = null;
-  private vadTimer: ReturnType<typeof setInterval> | null = null;
-  private localStatsInFlight = false;
+  private monitorTimer: ReturnType<typeof setInterval> | null = null;
+  private broadcastChannel: BroadcastChannel | null = null;
+  private listeners = new Set<SnapshotListener>();
 
   subscribe(listener: SnapshotListener): () => void {
     this.listeners.add(listener);
@@ -226,972 +178,31 @@ export class VoiceEngine {
   }
 
   getSnapshot(): VoiceEngineSnapshot {
+    const connectedPeerIds: Record<string, boolean> = {};
+    const peerStatuses: Record<string, PeerConnectionStatus> = {};
+    if (this.joined) {
+      for (const [peerId, st] of Object.entries(this.roster)) {
+        if (peerId === this.selfPlayerId || !st.joined) continue;
+        connectedPeerIds[peerId] = true;
+        peerStatuses[peerId] = 'connected';
+      }
+    }
+
+    const autoMutedPeerIds: Record<string, 'same-device' | 'howling'> = {};
+    for (const [id, reason] of this.autoMutedPeers) {
+      autoMutedPeerIds[id] = reason;
+    }
+
     return {
       joined: this.joined,
       selfMuted: this.selfMuted,
       listenOnly: this.listenOnly,
       error: this.error,
       speakingIds: { ...this.speakingIds },
-      connectedPeerIds: { ...this.connectedPeerIds },
-      peerStatuses: { ...this.peerStatuses },
-      autoMutedPeerIds: { ...this.autoMutedPeerIds },
+      connectedPeerIds,
+      peerStatuses,
+      autoMutedPeerIds,
     };
-  }
-
-  /** Attaches current online room identity & signaling callbacks without activating mic */
-  configureSession(
-    roomCode: string | null,
-    localPlayerId: string | null,
-    sendSignal: SignalSender | null,
-    sendVoiceState: VoiceStateSender | null,
-  ): void {
-    const changed =
-      this.roomCode !== roomCode || this.localPlayerId !== localPlayerId;
-    if (changed) {
-      if (this.joined) {
-        this.leave();
-      }
-      // Clear room-scoped preferences so same-device auto-mutes never bleed into a new room
-      this.peerPrefs.clear();
-      this.userUnmutedOverride.clear();
-      this.sameHostPeerIds.clear();
-      this.autoMutedPeerIds = {};
-    }
-    this.roomCode = roomCode;
-    this.localPlayerId = localPlayerId;
-    this.sendSignal = sendSignal;
-    this.sendVoiceState = sendVoiceState;
-  }
-
-  getPeerPref(playerId: string): PeerAudioPref {
-    return this.peerPrefs.get(playerId) ?? { volume: 0.85, muted: false };
-  }
-
-  setPeerVolume(playerId: string, volume: number): void {
-    const prev = this.getPeerPref(playerId);
-    const clamped = clamp01(volume);
-    const unmuting = clamped > 0.005;
-    if (unmuting && this.autoMutedPeerIds[playerId]) {
-      this.clearAutoMuteForPeer(playerId, true);
-    }
-    const next: PeerAudioPref = {
-      volume: clamped,
-      muted: unmuting ? false : prev.muted,
-    };
-    this.peerPrefs.set(playerId, next);
-    const entry = this.peers.get(playerId);
-    if (
-      unmuting &&
-      entry &&
-      entry.fadeProgress < 1 &&
-      entry.fadeTimer === null &&
-      entry.audioEl.srcObject
-    ) {
-      this.startSmoothFadeIn(entry);
-    } else {
-      this.applyPeerAudioOutput(playerId);
-    }
-  }
-
-  setPeerMuted(playerId: string, muted: boolean): void {
-    const prev = this.getPeerPref(playerId);
-    const nextMuted = Boolean(muted);
-    if (!nextMuted && this.autoMutedPeerIds[playerId]) {
-      this.clearAutoMuteForPeer(playerId, true);
-    }
-    const next: PeerAudioPref = { ...prev, muted: nextMuted };
-    this.peerPrefs.set(playerId, next);
-    const entry = this.peers.get(playerId);
-    if (
-      !nextMuted &&
-      entry &&
-      entry.fadeProgress < 1 &&
-      entry.fadeTimer === null &&
-      entry.audioEl.srcObject
-    ) {
-      this.startSmoothFadeIn(entry);
-    } else {
-      this.applyPeerAudioOutput(playerId);
-    }
-  }
-
-  async join(): Promise<void> {
-    if (this.joined) return;
-    if (!this.localPlayerId || !this.sendSignal || !this.sendVoiceState) {
-      this.error = '请先加入联机房间再开启语音';
-      this.emit();
-      return;
-    }
-    if (typeof RTCPeerConnection === 'undefined') {
-      this.error = '当前浏览器不支持 WebRTC 实时语音';
-      this.emit();
-      return;
-    }
-
-    this.error = null;
-    this.listenOnly = false;
-    this.selfMuted = false;
-    this.userUnmutedOverride.clear();
-    this.sameHostPeerIds.clear();
-    this.autoMutedPeerIds = {};
-
-    this.openSameHostChannel();
-    // Probe same-browser tabs immediately while getUserMedia is initializing
-    this.announceSameHost('HELLO');
-
-    const micResult = await this.acquireMicrophone();
-    if (!micResult.ok) {
-      this.listenOnly = true;
-      this.selfMuted = true;
-      if (Object.keys(this.autoMutedPeerIds).length === 0) {
-        this.error = micResult.reason;
-      }
-    }
-
-    this.joined = true;
-    bgmPlayer.setVoiceDucking(true);
-    this.announceSameHost('HELLO');
-    this.startVadLoop();
-    this.sendVoiceState(true, this.selfMuted);
-    this.syncPeersWithRoster(this.latestRoster);
-    this.emit();
-  }
-
-  async toggleSelfMute(): Promise<void> {
-    if (!this.joined) return;
-
-    if (this.listenOnly && this.selfMuted) {
-      const micResult = await this.acquireMicrophone();
-      if (!micResult.ok) {
-        this.error = micResult.reason;
-        this.emit();
-        return;
-      }
-      this.listenOnly = false;
-      this.selfMuted = false;
-      this.error = null;
-      const track = this.localStream?.getAudioTracks()[0] ?? null;
-      if (track && this.localStream) {
-        for (const [remoteId, entry] of this.peers.entries()) {
-          const sender = entry.pc
-            .getSenders()
-            .find((s) => s.track?.kind === 'audio');
-          if (sender) {
-            void sender.replaceTrack(track).then(() => this.capSenderBitrate(sender));
-          } else {
-            this.closePeer(remoteId);
-            void this.createAndSendOffer(remoteId);
-          }
-        }
-      }
-      this.sendVoiceState?.(true, false);
-      this.emit();
-      return;
-    }
-
-    this.selfMuted = !this.selfMuted;
-    if (this.localStream) {
-      for (const track of this.localStream.getAudioTracks()) {
-        track.enabled = !this.selfMuted;
-      }
-    }
-    if (this.selfMuted) {
-      this.latestLocalLevel = 0;
-      if (this.localPlayerId && this.speakingIds[this.localPlayerId]) {
-        this.speakingIds = { ...this.speakingIds, [this.localPlayerId]: false };
-      }
-    }
-    this.sendVoiceState?.(true, this.selfMuted);
-    this.emit();
-  }
-
-  leave(): void {
-    const wasJoined = this.joined;
-    this.announceSameHost('BYE');
-    this.closeSameHostChannel();
-
-    this.joined = false;
-    this.selfMuted = false;
-    this.listenOnly = false;
-    this.error = null;
-    this.latestLocalLevel = 0;
-    this.stopVadLoop();
-    bgmPlayer.setVoiceDucking(false);
-
-    for (const peerId of Array.from(this.peers.keys())) {
-      this.closePeer(peerId);
-    }
-
-    if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
-        track.stop();
-      }
-      this.localStream = null;
-    }
-
-    // Restore peerPrefs that were only muted by automatic anti-howling guard
-    for (const autoId of Object.keys(this.autoMutedPeerIds)) {
-      const prev = this.peerPrefs.get(autoId);
-      if (prev && prev.muted) {
-        this.peerPrefs.set(autoId, { ...prev, muted: false });
-      }
-    }
-
-    this.speakingIds = {};
-    this.connectedPeerIds = {};
-    this.peerStatuses = {};
-    this.sameHostPeerIds.clear();
-    this.userUnmutedOverride.clear();
-    this.autoMutedPeerIds = {};
-
-    if (wasJoined) {
-      this.sendVoiceState?.(false, false);
-    }
-    this.emit();
-  }
-
-  syncPeersWithRoster(roster: Record<string, SeatVoiceState>): void {
-    this.latestRoster = roster;
-    if (!this.joined || !this.localPlayerId) return;
-
-    const activeRemoteIds = new Set<string>();
-    for (const [playerId, st] of Object.entries(roster)) {
-      if (playerId === this.localPlayerId) continue;
-      if (st.joined) {
-        activeRemoteIds.add(playerId);
-      }
-    }
-
-    for (const existingId of Array.from(this.peers.keys())) {
-      if (!activeRemoteIds.has(existingId)) {
-        this.closePeer(existingId);
-      }
-    }
-
-    for (const remoteId of activeRemoteIds) {
-      if (!this.peers.has(remoteId) && this.localPlayerId < remoteId) {
-        void this.createAndSendOffer(remoteId);
-      }
-    }
-  }
-
-  async handleSignal(
-    fromPlayerId: string,
-    signal: VoiceSignalPayload,
-  ): Promise<void> {
-    if (!this.joined || !this.localPlayerId) return;
-
-    try {
-      if (signal.kind === 'offer') {
-        if (this.peers.has(fromPlayerId)) {
-          this.closePeer(fromPlayerId);
-        }
-        const entry = this.createPeer(fromPlayerId);
-        await entry.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
-        if (this.peers.get(fromPlayerId) !== entry) return;
-
-        entry.remoteDescSet = true;
-        await this.flushPendingIce(entry);
-        if (this.peers.get(fromPlayerId) !== entry) return;
-
-        const answer = await entry.pc.createAnswer();
-        if (this.peers.get(fromPlayerId) !== entry) return;
-
-        const tunedSdp = answer.sdp ? tuneOpusSdp(answer.sdp) : answer.sdp;
-        await entry.pc.setLocalDescription({ type: 'answer', sdp: tunedSdp });
-        if (this.peers.get(fromPlayerId) !== entry) return;
-
-        this.applyOutboundBitrate(entry.pc);
-        if (tunedSdp) {
-          this.sendSignal?.(fromPlayerId, { kind: 'answer', sdp: tunedSdp });
-        }
-      } else if (signal.kind === 'answer') {
-        const entry = this.peers.get(fromPlayerId);
-        if (!entry || entry.pc.signalingState !== 'have-local-offer') return;
-        await entry.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
-        if (this.peers.get(fromPlayerId) !== entry) return;
-
-        entry.remoteDescSet = true;
-        this.applyOutboundBitrate(entry.pc);
-        await this.flushPendingIce(entry);
-      } else if (signal.kind === 'ice') {
-        const entry = this.peers.get(fromPlayerId);
-        if (!entry) return;
-        const cand: RTCIceCandidateInit = {
-          candidate: signal.candidate,
-          sdpMid: signal.sdpMid,
-          sdpMLineIndex: signal.sdpMLineIndex,
-        };
-        if (entry.remoteDescSet) {
-          await entry.pc.addIceCandidate(cand);
-        } else {
-          entry.pendingIce.push(cand);
-        }
-      }
-    } catch {
-      // Ignore transient signaling races on fast leave/rejoin
-    }
-  }
-
-  private openSameHostChannel(): void {
-    this.closeSameHostChannel();
-    if (typeof BroadcastChannel === 'undefined') return;
-    try {
-      const ch = new BroadcastChannel(SAME_HOST_CHANNEL);
-      ch.onmessage = (ev: MessageEvent<SameHostMsg>) => {
-        const msg = ev.data;
-        if (!msg || !this.roomCode || !this.localPlayerId) return;
-        if (msg.roomCode !== this.roomCode || msg.tabId === this.tabId) return;
-        if (msg.playerId === this.localPlayerId) return;
-
-        if (msg.kind === 'HELLO') {
-          const isNew = !this.sameHostPeerIds.has(msg.playerId);
-          this.sameHostPeerIds.add(msg.playerId);
-          if (isNew) {
-            // Reply so the newly opened tab also knows about us immediately
-            this.announceSameHost('HELLO');
-          }
-          this.engageAutoMute(msg.playerId, 'same-device');
-        } else if (msg.kind === 'BYE') {
-          this.sameHostPeerIds.delete(msg.playerId);
-        }
-      };
-      this.sameHostChannel = ch;
-    } catch {
-      // BroadcastChannel unavailable in restricted contexts
-    }
-  }
-
-  private closeSameHostChannel(): void {
-    if (this.sameHostChannel) {
-      try {
-        this.sameHostChannel.close();
-      } catch {
-        // Ignore
-      }
-      this.sameHostChannel = null;
-    }
-  }
-
-  private announceSameHost(kind: 'HELLO' | 'BYE'): void {
-    if (!this.sameHostChannel || !this.roomCode || !this.localPlayerId) return;
-    try {
-      const payload: SameHostMsg = {
-        kind,
-        roomCode: this.roomCode,
-        playerId: this.localPlayerId,
-        tabId: this.tabId,
-      };
-      this.sameHostChannel.postMessage(payload);
-    } catch {
-      // Ignore
-    }
-  }
-
-  private engageAutoMute(playerId: string, reason: 'same-device' | 'howling'): void {
-    if (reason === 'same-device' && this.userUnmutedOverride.has(playerId)) {
-      return;
-    }
-    const alreadySame = this.autoMutedPeerIds[playerId] === reason;
-    this.autoMutedPeerIds = { ...this.autoMutedPeerIds, [playerId]: reason };
-
-    // Immediately silence audioEl to halt acoustic howling in <1ms
-    const prev = this.getPeerPref(playerId);
-    if (!prev.muted) {
-      this.peerPrefs.set(playerId, { ...prev, muted: true });
-    }
-    const entry = this.peers.get(playerId);
-    if (entry) {
-      if (entry.fadeTimer !== null) {
-        clearInterval(entry.fadeTimer);
-        entry.fadeTimer = null;
-      }
-      entry.audioEl.muted = true;
-      entry.audioEl.volume = 0;
-      entry.howlingTicks = 0;
-    }
-
-    this.error =
-      reason === 'same-device'
-        ? '检测到同设备多窗口已自动静音以防回音啸叫（佩戴耳机后可在下方单独取消闭麦）'
-        : '检测到扬声器与麦克风回授啸叫，已自动静音保护（请佩戴耳机或拉开设备距离后再取消闭麦）';
-
-    if (!alreadySame || !prev.muted) {
-      this.emit();
-    }
-  }
-
-  private clearAutoMuteForPeer(playerId: string, byUser: boolean): void {
-    if (byUser) {
-      this.userUnmutedOverride.add(playerId);
-    }
-    if (this.autoMutedPeerIds[playerId]) {
-      const next = { ...this.autoMutedPeerIds };
-      delete next[playerId];
-      this.autoMutedPeerIds = next;
-      if (Object.keys(next).length === 0) {
-        this.error = null;
-      }
-      this.emit();
-    }
-  }
-
-  private applyPeerAudioOutput(playerId: string): void {
-    const entry = this.peers.get(playerId);
-    if (!entry) return;
-    const pref = this.getPeerPref(playerId);
-    const shouldMute = pref.muted || Boolean(this.autoMutedPeerIds[playerId]);
-    entry.audioEl.muted = shouldMute;
-    entry.audioEl.volume = shouldMute ? 0 : pref.volume * entry.fadeProgress;
-  }
-
-  private startSmoothFadeIn(entry: PeerEntry): void {
-    if (this.autoMutedPeerIds[entry.playerId]) {
-      entry.audioEl.muted = true;
-      entry.audioEl.volume = 0;
-      return;
-    }
-    if (entry.fadeTimer !== null) {
-      clearInterval(entry.fadeTimer);
-      entry.fadeTimer = null;
-    }
-    if (entry.audioEl.paused && entry.audioEl.srcObject) {
-      void entry.audioEl.play().catch(() => {});
-    }
-    entry.fadeProgress = 0;
-    this.applyPeerAudioOutput(entry.playerId);
-
-    // 210ms smooth anti-pop ramp once ICE host-IP safety check has cleared
-    entry.fadeTimer = setInterval(() => {
-      if (this.peers.get(entry.playerId) !== entry) {
-        if (entry.fadeTimer !== null) clearInterval(entry.fadeTimer);
-        return;
-      }
-      if (this.autoMutedPeerIds[entry.playerId]) {
-        entry.audioEl.muted = true;
-        entry.audioEl.volume = 0;
-        if (entry.fadeTimer !== null) {
-          clearInterval(entry.fadeTimer);
-          entry.fadeTimer = null;
-        }
-        return;
-      }
-      entry.fadeProgress = Math.min(1, entry.fadeProgress + 0.14);
-      this.applyPeerAudioOutput(entry.playerId);
-      if (entry.fadeProgress >= 1 && entry.fadeTimer !== null) {
-        clearInterval(entry.fadeTimer);
-        entry.fadeTimer = null;
-      }
-    }, 30);
-  }
-
-  private async inspectPeerSameHostIce(entry: PeerEntry): Promise<boolean> {
-    if (this.sameHostPeerIds.has(entry.playerId)) {
-      this.engageAutoMute(entry.playerId, 'same-device');
-      return true;
-    }
-    if (entry.sameHostChecked || typeof entry.pc.getStats !== 'function') {
-      return false;
-    }
-    try {
-      const stats = await entry.pc.getStats();
-      if (this.peers.get(entry.playerId) !== entry) return false;
-      const locals = new Map<string, { address?: string; candidateType?: string }>();
-      const remotes = new Map<string, { address?: string; candidateType?: string }>();
-      let activePair: { localCandidateId?: string; remoteCandidateId?: string } | null = null;
-
-      stats.forEach((report) => {
-        const r = report as unknown as {
-          id?: string;
-          type?: string;
-          state?: string;
-          nominated?: boolean;
-          address?: string;
-          ip?: string;
-          candidateType?: string;
-          localCandidateId?: string;
-          remoteCandidateId?: string;
-        };
-        if (r.type === 'local-candidate' && r.id) {
-          locals.set(r.id, { address: r.address ?? r.ip, candidateType: r.candidateType });
-        } else if (r.type === 'remote-candidate' && r.id) {
-          remotes.set(r.id, { address: r.address ?? r.ip, candidateType: r.candidateType });
-        } else if (
-          r.type === 'candidate-pair' &&
-          (r.nominated || r.state === 'succeeded')
-        ) {
-          activePair = {
-            localCandidateId: r.localCandidateId,
-            remoteCandidateId: r.remoteCandidateId,
-          };
-        }
-      });
-
-      if (!activePair) return false;
-      const pair = activePair as { localCandidateId?: string; remoteCandidateId?: string };
-      const loc = pair.localCandidateId ? locals.get(pair.localCandidateId) : undefined;
-      const rem = pair.remoteCandidateId ? remotes.get(pair.remoteCandidateId) : undefined;
-      if (!loc?.address || !rem?.address) return false;
-
-      // Only mark checked once we actually inspected concrete candidate addresses
-      entry.sameHostChecked = true;
-      if (
-        isSameHostCandidatePair(
-          loc.address,
-          rem.address,
-          loc.candidateType,
-          rem.candidateType,
-        )
-      ) {
-        this.sameHostPeerIds.add(entry.playerId);
-        this.engageAutoMute(entry.playerId, 'same-device');
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
-  private async acquireMicrophone(): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function'
-    ) {
-      return {
-        ok: false,
-        reason: '当前环境无麦克风接口，已进入仅收听模式',
-      };
-    }
-
-    try {
-      // Strictly clean W3C audio triad — NO experimental voiceIsolation or forced sampleRate/latency
-      // which conflict with macOS CoreAudio VoiceProcessingIO and cause digital screeching!
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-
-      this.localStream = stream;
-      return { ok: true };
-    } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        return {
-          ok: false,
-          reason: '未授予麦克风权限，已进入仅收听模式',
-        };
-      }
-      return {
-        ok: false,
-        reason: '未检测到可用麦克风，已进入仅收听模式',
-      };
-    }
-  }
-
-  private createPeer(remotePlayerId: string): PeerEntry {
-    const pc = new RTCPeerConnection(RTC_CONFIG);
-    const audioEl = document.createElement('audio');
-    audioEl.autoplay = true;
-    audioEl.setAttribute('playsinline', 'true');
-    audioEl.preload = 'none';
-    audioEl.volume = 0;
-    audioEl.muted = true;
-
-    const sink = getOrCreateAudioSink();
-    if (sink) {
-      sink.appendChild(audioEl);
-    }
-
-    const entry: PeerEntry = {
-      playerId: remotePlayerId,
-      pc,
-      audioEl,
-      pendingIce: [],
-      remoteDescSet: false,
-      lastVoiceAt: 0,
-      fadeTimer: null,
-      fadeProgress: 0,
-      howlingTicks: 0,
-      sameHostChecked: false,
-    };
-
-    if (this.sameHostPeerIds.has(remotePlayerId)) {
-      this.engageAutoMute(remotePlayerId, 'same-device');
-    }
-
-    if (this.localStream) {
-      for (const track of this.localStream.getAudioTracks()) {
-        pc.addTrack(track, this.localStream);
-      }
-    } else {
-      pc.addTransceiver('audio', { direction: 'recvonly' });
-    }
-
-    pc.onicecandidate = (event) => {
-      if (this.peers.get(remotePlayerId) !== entry) return;
-      if (event.candidate) {
-        this.sendSignal?.(remotePlayerId, {
-          kind: 'ice',
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid,
-          sdpMLineIndex: event.candidate.sdpMLineIndex,
-        });
-      }
-    };
-
-    pc.ontrack = (event) => {
-      if (this.peers.get(remotePlayerId) !== entry) return;
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      if (entry.audioEl.srcObject !== stream) {
-        entry.audioEl.srcObject = stream;
-      }
-      // Keep audioEl muted during ICE handshake so autoplay unlocks silently and same-device
-      // host IP checks complete BEFORE a single frame of speaker audio can loop into the mic!
-      void entry.audioEl.play().catch(() => {});
-      if (this.sameHostPeerIds.has(remotePlayerId)) {
-        this.engageAutoMute(remotePlayerId, 'same-device');
-      } else if (
-        pc.connectionState === 'connected' ||
-        pc.iceConnectionState === 'connected' ||
-        pc.iceConnectionState === 'completed'
-      ) {
-        void this.inspectPeerSameHostIce(entry).then((isSame) => {
-          if (this.peers.get(remotePlayerId) === entry && !isSame && entry.fadeProgress === 0) {
-            this.startSmoothFadeIn(entry);
-          }
-        });
-      }
-    };
-
-    const handleConnectedMediaGate = () => {
-      if (this.peers.get(remotePlayerId) !== entry) return;
-      void this.inspectPeerSameHostIce(entry).then((isSame) => {
-        if (this.peers.get(remotePlayerId) !== entry) return;
-        if (!isSame && entry.fadeProgress === 0 && entry.fadeTimer === null) {
-          this.startSmoothFadeIn(entry);
-        }
-      });
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      if (this.peers.get(remotePlayerId) !== entry) return;
-      if (
-        pc.iceConnectionState === 'connected' ||
-        pc.iceConnectionState === 'completed'
-      ) {
-        handleConnectedMediaGate();
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (this.peers.get(remotePlayerId) !== entry) return;
-      const st = pc.connectionState;
-      const isConn = st === 'connected';
-      const nextStatus: PeerConnectionStatus =
-        st === 'connected'
-          ? 'connected'
-          : st === 'failed'
-            ? 'failed'
-            : 'connecting';
-
-      if (isConn) {
-        handleConnectedMediaGate();
-      }
-
-      let dirty = false;
-      if (Boolean(this.connectedPeerIds[remotePlayerId]) !== isConn) {
-        this.connectedPeerIds = {
-          ...this.connectedPeerIds,
-          [remotePlayerId]: isConn,
-        };
-        dirty = true;
-      }
-      if (this.peerStatuses[remotePlayerId] !== nextStatus) {
-        this.peerStatuses = {
-          ...this.peerStatuses,
-          [remotePlayerId]: nextStatus,
-        };
-        dirty = true;
-      }
-      if (st === 'failed') {
-        this.error =
-          '部分玩家处于严格对称型 NAT 网络，直连受阻（需在同一局域网或配置 TURN 中继）';
-        dirty = true;
-      }
-      if (dirty) {
-        this.emit();
-      }
-      if (st === 'closed') {
-        this.closePeer(remotePlayerId);
-      }
-    };
-
-    this.peerStatuses = {
-      ...this.peerStatuses,
-      [remotePlayerId]: 'connecting',
-    };
-    this.peers.set(remotePlayerId, entry);
-    return entry;
-  }
-
-  private applyOutboundBitrate(pc: RTCPeerConnection): void {
-    for (const sender of pc.getSenders()) {
-      if (sender.track?.kind === 'audio') {
-        void this.capSenderBitrate(sender);
-      }
-    }
-  }
-
-  private async capSenderBitrate(sender: RTCRtpSender): Promise<void> {
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      params.encodings[0].maxBitrate = SPEECH_BITRATE_BPS;
-      await sender.setParameters(params);
-    } catch {
-      // Ignore browser bitrate cap errors
-    }
-  }
-
-  private async createAndSendOffer(remotePlayerId: string): Promise<void> {
-    const entry = this.createPeer(remotePlayerId);
-    try {
-      const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-      if (this.peers.get(remotePlayerId) !== entry) return;
-
-      const tunedSdp = offer.sdp ? tuneOpusSdp(offer.sdp) : offer.sdp;
-      await entry.pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
-      if (this.peers.get(remotePlayerId) !== entry) return;
-
-      if (tunedSdp) {
-        this.sendSignal?.(remotePlayerId, { kind: 'offer', sdp: tunedSdp });
-      }
-    } catch {
-      if (this.peers.get(remotePlayerId) === entry) {
-        this.closePeer(remotePlayerId);
-      }
-    }
-  }
-
-  private async flushPendingIce(entry: PeerEntry): Promise<void> {
-    if (entry.pendingIce.length === 0) return;
-    const queued = entry.pendingIce.splice(0, entry.pendingIce.length);
-    for (const cand of queued) {
-      try {
-        await entry.pc.addIceCandidate(cand);
-      } catch {
-        // Ignore stale candidates
-      }
-    }
-  }
-
-  private closePeer(playerId: string): void {
-    const entry = this.peers.get(playerId);
-    if (!entry) return;
-    this.peers.delete(playerId);
-
-    if (entry.fadeTimer !== null) {
-      clearInterval(entry.fadeTimer);
-      entry.fadeTimer = null;
-    }
-
-    entry.audioEl.muted = true;
-    entry.audioEl.volume = 0;
-    entry.audioEl.pause();
-    entry.audioEl.srcObject = null;
-    if (entry.audioEl.parentNode) {
-      entry.audioEl.parentNode.removeChild(entry.audioEl);
-    }
-    try {
-      entry.pc.close();
-    } catch {
-      // Ignore
-    }
-
-    let changed = false;
-    if (this.speakingIds[playerId]) {
-      const next = { ...this.speakingIds };
-      delete next[playerId];
-      this.speakingIds = next;
-      changed = true;
-    }
-    if (this.connectedPeerIds[playerId]) {
-      const next = { ...this.connectedPeerIds };
-      delete next[playerId];
-      this.connectedPeerIds = next;
-      changed = true;
-    }
-    if (this.peerStatuses[playerId]) {
-      const next = { ...this.peerStatuses };
-      delete next[playerId];
-      this.peerStatuses = next;
-      changed = true;
-    }
-    if (this.autoMutedPeerIds[playerId]) {
-      const next = { ...this.autoMutedPeerIds };
-      delete next[playerId];
-      this.autoMutedPeerIds = next;
-      changed = true;
-    }
-    if (changed) {
-      this.emit();
-    }
-  }
-
-  private readRemoteAudioLevel(pc: RTCPeerConnection): number {
-    let maxLevel = 0;
-    for (const receiver of pc.getReceivers()) {
-      if (receiver.track?.kind !== 'audio') continue;
-      if (typeof receiver.getSynchronizationSources !== 'function') continue;
-      try {
-        const sources = receiver.getSynchronizationSources();
-        for (const src of sources) {
-          const level = typeof src.audioLevel === 'number' ? src.audioLevel : 0;
-          if (level > maxLevel) maxLevel = level;
-        }
-      } catch {
-        // Ignore transient receiver state
-      }
-    }
-    return maxLevel;
-  }
-
-  private pollLocalAudioLevel(now: number): void {
-    if (this.localStatsInFlight || this.selfMuted || !this.localPlayerId) return;
-    const activePeer = Array.from(this.peers.values()).find(
-      (entry) =>
-        entry.pc.connectionState === 'connected' ||
-        entry.pc.iceConnectionState === 'connected' ||
-        entry.pc.iceConnectionState === 'completed',
-    );
-    if (!activePeer || typeof activePeer.pc.getStats !== 'function') return;
-
-    this.localStatsInFlight = true;
-    void activePeer.pc
-      .getStats()
-      .then((stats) => {
-        if (!this.joined || this.selfMuted || !this.localPlayerId) return;
-        let maxLevel = 0;
-        stats.forEach((report) => {
-          const rec = report as unknown as {
-            type?: string;
-            kind?: string;
-            audioLevel?: number;
-          };
-          if (
-            rec.type === 'media-source' &&
-            rec.kind === 'audio' &&
-            typeof rec.audioLevel === 'number' &&
-            rec.audioLevel > maxLevel
-          ) {
-            maxLevel = rec.audioLevel;
-          }
-        });
-        this.latestLocalLevel = maxLevel;
-        if (maxLevel > VAD_AUDIO_LEVEL_THRESHOLD) {
-          this.localLastVoiceAt = now;
-        }
-        const isSpeaking = now - this.localLastVoiceAt < VAD_HOLD_MS;
-        if (Boolean(this.speakingIds[this.localPlayerId]) !== isSpeaking) {
-          this.speakingIds = {
-            ...this.speakingIds,
-            [this.localPlayerId]: isSpeaking,
-          };
-          this.emit();
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        this.localStatsInFlight = false;
-      });
-  }
-
-  private startVadLoop(): void {
-    this.stopVadLoop();
-    // 8 Hz zero-AudioContext native WebRTC VAD + Real-Time Anti-Howling Circuit Breaker
-    this.vadTimer = setInterval(() => {
-      if (!this.joined) return;
-      const now = performance.now();
-      let changed = false;
-      let nextSpeaking: Record<string, boolean> | null = null;
-
-      const updateFlag = (id: string, isNowSpeaking: boolean) => {
-        const prev = Boolean(this.speakingIds[id]);
-        if (prev !== isNowSpeaking) {
-          if (!nextSpeaking) nextSpeaking = { ...this.speakingIds };
-          nextSpeaking[id] = isNowSpeaking;
-          changed = true;
-        }
-      };
-
-      if (this.localPlayerId) {
-        if (this.selfMuted) {
-          this.latestLocalLevel = 0;
-          updateFlag(this.localPlayerId, false);
-        } else {
-          this.pollLocalAudioLevel(now);
-        }
-      }
-
-      for (const entry of this.peers.values()) {
-        if (
-          !entry.sameHostChecked &&
-          (entry.pc.connectionState === 'connected' ||
-            entry.pc.iceConnectionState === 'connected' ||
-            entry.pc.iceConnectionState === 'completed')
-        ) {
-          void this.inspectPeerSameHostIce(entry);
-        }
-        const pref = this.getPeerPref(entry.playerId);
-        const isMuted = pref.muted || Boolean(this.autoMutedPeerIds[entry.playerId]);
-        if (!isMuted && pref.volume > 0.01) {
-          const remoteLevel = this.readRemoteAudioLevel(entry.pc);
-          if (remoteLevel > VAD_AUDIO_LEVEL_THRESHOLD) {
-            entry.lastVoiceAt = now;
-          }
-          updateFlag(entry.playerId, now - entry.lastVoiceAt < VAD_HOLD_MS);
-
-          // Anti-Howling Circuit Breaker: sustained simultaneous high saturation on both mic & speaker
-          if (
-            !this.selfMuted &&
-            remoteLevel > HOWLING_LEVEL_THRESHOLD &&
-            this.latestLocalLevel > HOWLING_LEVEL_THRESHOLD
-          ) {
-            entry.howlingTicks += 1;
-            if (entry.howlingTicks >= HOWLING_TRIP_TICKS) {
-              this.engageAutoMute(entry.playerId, 'howling');
-              updateFlag(entry.playerId, false);
-            }
-          } else {
-            entry.howlingTicks = Math.max(0, entry.howlingTicks - 1);
-          }
-        } else {
-          entry.howlingTicks = 0;
-          updateFlag(entry.playerId, false);
-        }
-      }
-
-      if (changed && nextSpeaking) {
-        this.speakingIds = nextSpeaking;
-        this.emit();
-      }
-    }, 120);
-  }
-
-  private stopVadLoop(): void {
-    if (this.vadTimer !== null) {
-      clearInterval(this.vadTimer);
-      this.vadTimer = null;
-    }
-    this.localStatsInFlight = false;
   }
 
   private emit(): void {
@@ -1200,6 +211,820 @@ export class VoiceEngine {
       listener(snap);
     }
   }
+
+  getPeerPref(playerId: string): PeerAudioPref {
+    return this.peerPrefs.get(playerId) ?? { volume: 0.85, muted: false };
+  }
+
+  setPeerVolume(playerId: string, volume: number): void {
+    const prev = this.getPeerPref(playerId);
+    const next: PeerAudioPref = {
+      volume: clampVolume(volume),
+      muted: prev.muted,
+    };
+    this.peerPrefs.set(playerId, next);
+    this.applyPeerGain(playerId);
+  }
+
+  setPeerMuted(playerId: string, muted: boolean): void {
+    const prev = this.getPeerPref(playerId);
+    const next: PeerAudioPref = {
+      volume: prev.volume,
+      muted: Boolean(muted),
+    };
+    this.peerPrefs.set(playerId, next);
+
+    let autoChanged = false;
+    if (!next.muted) {
+      this.userUnmutedOverrides.add(playerId);
+      if (this.autoMutedPeers.delete(playerId)) {
+        autoChanged = true;
+      }
+      const peer = this.peers.get(playerId);
+      if (peer) peer.howlingTicks = 0;
+    } else {
+      this.userUnmutedOverrides.delete(playerId);
+    }
+
+    this.applyPeerGain(playerId);
+    if (autoChanged) {
+      this.emit();
+    }
+  }
+
+  configureSession(
+    roomCode: string | null,
+    selfPlayerId: string | null,
+    sendVoiceFrame: FrameSender | null,
+    sendVoiceState: VoiceStateSender | null,
+  ): void {
+    const roomChanged =
+      this.roomCode !== roomCode || this.selfPlayerId !== selfPlayerId;
+
+    this.roomCode = roomCode;
+    this.selfPlayerId = selfPlayerId;
+    this.sendVoiceFrame = sendVoiceFrame;
+    this.sendVoiceState = sendVoiceState;
+
+    if (!roomCode || !selfPlayerId) {
+      this.leave();
+      this.roster = {};
+      return;
+    }
+
+    if (roomChanged && this.joined) {
+      this.leave();
+      return;
+    }
+
+    // On seamless WebSocket reconnect into the same room while joined,
+    // immediately restore server-side voiceJoined / voiceMuted state!
+    if (this.joined && this.sendVoiceState) {
+      this.sendVoiceState(true, this.selfMuted);
+    }
+  }
+
+  syncPeersWithRoster(roster: Record<string, SeatVoiceState>): void {
+    this.roster = { ...roster };
+    if (!this.joined) return;
+
+    // Clean up playback nodes for peers who left the room or left voice
+    for (const [peerId, peer] of [...this.peers.entries()]) {
+      const st = this.roster[peerId];
+      if (!st || !st.joined) {
+        try {
+          peer.gainNode.disconnect();
+        } catch {
+          // ignore
+        }
+        this.peers.delete(peerId);
+        delete this.speakingIds[peerId];
+        this.autoMutedPeers.delete(peerId);
+      }
+    }
+
+    // Pre-create gain nodes for newly joined voice peers
+    for (const [peerId, st] of Object.entries(this.roster)) {
+      if (peerId === this.selfPlayerId || !st.joined) continue;
+      this.ensurePeerPlayback(peerId);
+    }
+
+    this.emit();
+  }
+
+  async join(): Promise<void> {
+    if (this.joined || this.joining) return;
+    if (!this.roomCode || !this.selfPlayerId || !this.sendVoiceState) {
+      this.error = '请先加入在线联机房间';
+      this.emit();
+      return;
+    }
+
+    this.joining = true;
+    this.error = null;
+    this.listenOnly = false;
+    this.autoMutedPeers.clear();
+    this.userUnmutedOverrides.clear();
+    this.sameDevicePeerIds.clear();
+    this.pcmQueueLen = 0;
+    this.downsampleFilter = { lpY: 0, phase: 0, prevSample: 0 };
+    this.wasTransmitting = false;
+
+    try {
+      // 1. Initialize & unlock Web Audio playback pipeline inside user click gesture
+      await this.initPlaybackGraph();
+
+      // 2. Request local microphone (gracefully fall back to listen-only if unavailable/denied)
+      const micReady = await this.initMicrophoneCapture();
+      if (!micReady) {
+        this.listenOnly = true;
+        this.selfMuted = true;
+      } else {
+        this.listenOnly = false;
+        this.selfMuted = false;
+      }
+
+      this.joined = true;
+      bgmPlayer.setVoiceDucking(true);
+      this.startSameDeviceChannel();
+      this.startMonitorLoop();
+
+      // Ensure playback nodes exist for peers already in voice
+      for (const [peerId, st] of Object.entries(this.roster)) {
+        if (peerId !== this.selfPlayerId && st.joined) {
+          this.ensurePeerPlayback(peerId);
+        }
+      }
+
+      this.sendVoiceState(true, this.selfMuted);
+      this.emit();
+    } catch (err) {
+      this.cleanupAllAudio();
+      this.joined = false;
+      this.error =
+        err instanceof Error ? err.message : '语音初始化失败，请重试';
+      this.emit();
+    } finally {
+      this.joining = false;
+    }
+  }
+
+  leave(): void {
+    const wasJoined = this.joined;
+    this.joined = false;
+    this.joining = false;
+    this.selfMuted = false;
+    this.listenOnly = false;
+    this.error = null;
+    this.speakingIds = {};
+    this.lastLocalVoiceAt = 0;
+    this.lastLocalRms = 0;
+    this.wasTransmitting = false;
+    this.pcmQueueLen = 0;
+    this.autoMutedPeers.clear();
+    this.userUnmutedOverrides.clear();
+    this.sameDevicePeerIds.clear();
+
+    this.stopMonitorLoop();
+    this.stopSameDeviceChannel();
+    this.cleanupAllAudio();
+    bgmPlayer.setVoiceDucking(false);
+
+    if (wasJoined && this.sendVoiceState) {
+      this.sendVoiceState(false, false);
+    }
+    this.emit();
+  }
+
+  async toggleSelfMute(): Promise<void> {
+    if (!this.joined) return;
+
+    if (this.listenOnly) {
+      // Retry acquiring microphone if previously in listen-only mode
+      this.error = null;
+      const micReady = await this.initMicrophoneCapture();
+      if (!micReady) {
+        this.emit();
+        return;
+      }
+      this.listenOnly = false;
+      this.selfMuted = false;
+      this.sendVoiceState?.(true, false);
+      this.emit();
+      return;
+    }
+
+    this.selfMuted = !this.selfMuted;
+    this.pcmQueueLen = 0;
+    this.downsampleFilter = { lpY: 0, phase: 0, prevSample: 0 };
+    this.wasTransmitting = false;
+    if (this.localStream) {
+      for (const track of this.localStream.getAudioTracks()) {
+        track.enabled = !this.selfMuted;
+      }
+    }
+    if (this.selfMuted && this.selfPlayerId && this.speakingIds[this.selfPlayerId]) {
+      this.speakingIds[this.selfPlayerId] = false;
+    }
+    this.sendVoiceState?.(true, this.selfMuted);
+    this.emit();
+  }
+
+  /**
+   * Handles a binary voice audio packet relayed from the WebSocket server.
+   */
+  handleIncomingFrame(packet: Uint8Array): void {
+    if (!this.joined || !this.audioCtx) return;
+
+    const decoded = decodeVoiceFrame(packet);
+    if (!decoded) return;
+    const { fromPlayerId, rms, samples } = decoded;
+    if (!fromPlayerId || fromPlayerId === this.selfPlayerId) return;
+
+    const peer = this.ensurePeerPlayback(fromPlayerId);
+    if (!peer) return;
+
+    const nowMs = performance.now();
+    peer.lastPacketAt = nowMs;
+    peer.lastRms = rms;
+    if (rms >= REMOTE_SPEAKING_RMS) {
+      peer.lastVoiceAt = nowMs;
+      if (!this.speakingIds[fromPlayerId]) {
+        this.speakingIds[fromPlayerId] = true;
+        this.emit();
+      }
+    }
+
+    // Skip decoding/scheduling work if locally muted or auto-muted
+    if (this.isPeerEffectivelyMuted(fromPlayerId)) {
+      return;
+    }
+
+    const ctx = this.audioCtx;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+      return;
+    }
+
+    // Schedule decoded 16 kHz mono frame into this peer's adaptive jitter buffer
+    const audioBuf = ctx.createBuffer(1, samples.length, VOICE_SAMPLE_RATE);
+    const channelData = audioBuf.getChannelData(0);
+
+    const nowSec = ctx.currentTime;
+    const isFreshBurst = peer.nextPlayTime < nowSec + 0.002;
+
+    if (isFreshBurst) {
+      // Smooth 3ms cosine fade-in on start of a new speech burst -> zero click/pop
+      const fadeLen = Math.min(BURST_FADE_SAMPLES, samples.length);
+      for (let i = 0; i < fadeLen; i++) {
+        const gain = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeLen);
+        channelData[i] = samples[i] * gain;
+      }
+      for (let i = fadeLen; i < samples.length; i++) {
+        channelData[i] = samples[i];
+      }
+      peer.nextPlayTime = nowSec + JITTER_TARGET_SEC;
+    } else {
+      channelData.set(samples);
+      // Guard against runaway TCP queue latency after brief network pauses
+      if (peer.nextPlayTime > nowSec + JITTER_MAX_DRIFT_SEC) {
+        peer.nextPlayTime = nowSec + JITTER_TARGET_SEC + 0.02;
+      }
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(peer.gainNode);
+    src.start(peer.nextPlayTime);
+    peer.nextPlayTime += audioBuf.duration;
+  }
+
+  private isPeerEffectivelyMuted(playerId: string): boolean {
+    if (this.autoMutedPeers.has(playerId)) return true;
+    const pref = this.getPeerPref(playerId);
+    return pref.muted || pref.volume <= 0.001;
+  }
+
+  private ensurePeerPlayback(playerId: string): RemotePeerPlayback | null {
+    const existing = this.peers.get(playerId);
+    if (existing) return existing;
+    if (!this.audioCtx || !this.masterCompressor) return null;
+
+    const gainNode = this.audioCtx.createGain();
+    gainNode.connect(this.masterCompressor);
+
+    const entry: RemotePeerPlayback = {
+      playerId,
+      gainNode,
+      nextPlayTime: 0,
+      lastPacketAt: 0,
+      lastVoiceAt: 0,
+      lastRms: 0,
+      howlingTicks: 0,
+    };
+    this.peers.set(playerId, entry);
+
+    // If we already detected this peer lives on the exact same machine/browser, auto-mute it
+    if (
+      this.sameDevicePeerIds.has(playerId) &&
+      !this.userUnmutedOverrides.has(playerId)
+    ) {
+      this.autoMutedPeers.set(playerId, 'same-device');
+    }
+
+    this.applyPeerGain(playerId);
+    return entry;
+  }
+
+  private applyPeerGain(playerId: string): void {
+    const peer = this.peers.get(playerId);
+    if (!peer || !this.audioCtx) return;
+
+    const muted = this.isPeerEffectivelyMuted(playerId);
+    const pref = this.getPeerPref(playerId);
+    // Gentle perceptual loudness curve up to 1.25x so quiet microphones are still easy to hear
+    const targetGain = muted ? 0 : Math.pow(pref.volume, 1.15) * 1.25;
+    const now = this.audioCtx.currentTime;
+    peer.gainNode.gain.cancelScheduledValues(now);
+    peer.gainNode.gain.setTargetAtTime(targetGain, now, 0.015);
+  }
+
+  private async initPlaybackGraph(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (this.audioCtx) {
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume().catch(() => {});
+      }
+      return;
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('当前浏览器不支持 Web Audio 语音播放');
+    }
+
+    const ctx = new AudioCtx({ latencyHint: 'interactive' });
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+
+    // Soft speech limiter prevents multi-speaker clipping and protects ears
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -12;
+    compressor.knee.value = 16;
+    compressor.ratio.value = 5;
+    compressor.attack.value = 0.004;
+    compressor.release.value = 0.14;
+
+    this.audioCtx = ctx;
+    this.masterCompressor = compressor;
+    this.directSpeakerFallback = false;
+
+    // Route through MediaStreamAudioDestination -> hidden DOM <audio> element so Chromium/Edge/Safari
+    // register remote speech inside the hardware AEC3 echo-cancellation reference path!
+    if (typeof ctx.createMediaStreamDestination === 'function') {
+      const dest = ctx.createMediaStreamDestination();
+      compressor.connect(dest);
+      const audioEl = document.createElement('audio');
+      audioEl.autoplay = true;
+      audioEl.setAttribute('playsinline', '');
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+      audioEl.srcObject = dest.stream;
+
+      const sink = getOrCreateAudioSink();
+      sink?.appendChild(audioEl);
+
+      this.outputDestNode = dest;
+      this.outputAudioEl = audioEl;
+
+      try {
+        await audioEl.play();
+      } catch {
+        // Fallback cleanly to direct Web Audio destination if <audio>.play() is blocked
+        this.switchToDirectSpeakerFallback();
+      }
+    } else {
+      this.switchToDirectSpeakerFallback();
+    }
+  }
+
+  private switchToDirectSpeakerFallback(): void {
+    if (this.directSpeakerFallback || !this.audioCtx || !this.masterCompressor) {
+      return;
+    }
+    this.directSpeakerFallback = true;
+    if (this.outputAudioEl) {
+      try {
+        this.outputAudioEl.pause();
+        this.outputAudioEl.srcObject = null;
+        this.outputAudioEl.remove();
+      } catch {
+        // ignore
+      }
+      this.outputAudioEl = null;
+    }
+    if (this.outputDestNode) {
+      try {
+        this.masterCompressor.disconnect(this.outputDestNode);
+      } catch {
+        // ignore
+      }
+      this.outputDestNode = null;
+    }
+    this.masterCompressor.connect(this.audioCtx.destination);
+  }
+
+  private async initMicrophoneCapture(): Promise<boolean> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.error = '当前环境不支持麦克风（需 HTTPS 或 localhost），已进入仅收听模式';
+      return false;
+    }
+    if (!this.audioCtx) return false;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      this.stopMicrophoneCapture();
+      this.localStream = stream;
+
+      const ctx = this.audioCtx;
+      const source = ctx.createMediaStreamSource(stream);
+      this.micSourceNode = source;
+
+      // Silent 0-gain sink keeps ScriptProcessor / Worklet pulling audio without EVER echoing local mic!
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      silentGain.connect(ctx.destination);
+      this.silentSinkGain = silentGain;
+
+      const attachedWorklet = await this.tryAttachCaptureWorklet(
+        ctx,
+        source,
+        silentGain,
+      );
+      if (!attachedWorklet) {
+        this.attachScriptProcessorFallback(ctx, source, silentGain);
+      }
+
+      return true;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        this.error = '麦克风权限被拒绝，已进入仅收听模式';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        this.error = '未检测到麦克风设备，已进入仅收听模式';
+      } else {
+        this.error = '无法开启麦克风，已进入仅收听模式';
+      }
+      return false;
+    }
+  }
+
+  private async tryAttachCaptureWorklet(
+    ctx: AudioContext,
+    source: MediaStreamAudioSourceNode,
+    silentGain: GainNode,
+  ): Promise<boolean> {
+    if (
+      !ctx.audioWorklet ||
+      typeof AudioWorkletNode === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined'
+    ) {
+      return false;
+    }
+
+    try {
+      if (!this.workletLoadedCtx.has(ctx)) {
+        const blob = new Blob([CAPTURE_WORKLET_CODE], {
+          type: 'application/javascript',
+        });
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          await ctx.audioWorklet.addModule(blobUrl);
+          this.workletLoadedCtx.add(ctx);
+        } finally {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (!this.audioCtx || this.audioCtx !== ctx) {
+        return false;
+      }
+
+      const worklet = new AudioWorkletNode(ctx, 'splendor-mic-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+      });
+      worklet.port.onmessage = (e: MessageEvent<Float32Array>) => {
+        if (e.data instanceof Float32Array) {
+          this.handleCapturedPcmChunk(e.data, ctx.sampleRate);
+        }
+      };
+
+      source.connect(worklet);
+      worklet.connect(silentGain);
+      this.workletNode = worklet;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private attachScriptProcessorFallback(
+    ctx: AudioContext,
+    source: MediaStreamAudioSourceNode,
+    silentGain: GainNode,
+  ): void {
+    const proc = ctx.createScriptProcessor(2048, 1, 1);
+    proc.onaudioprocess = (ev) => {
+      const ch = ev.inputBuffer.getChannelData(0);
+      this.handleCapturedPcmChunk(ch, ctx.sampleRate);
+    };
+    source.connect(proc);
+    proc.connect(silentGain);
+    this.scriptNode = proc;
+  }
+
+  private handleCapturedPcmChunk(
+    rawPcm: Float32Array,
+    inputSampleRate: number,
+  ): void {
+    if (!this.joined || this.selfMuted || this.listenOnly) {
+      this.lastLocalRms = 0;
+      return;
+    }
+
+    const downsampled = downsampleTo16k(
+      rawPcm,
+      inputSampleRate,
+      this.downsampleFilter,
+    );
+    if (downsampled.length === 0) return;
+
+    // Append into contiguous ring buffer and emit exact 640-sample (40ms) IMA-ADPCM frames
+    if (this.pcmQueueLen + downsampled.length > this.pcmQueue.length) {
+      const nextBuf = new Float32Array(
+        Math.max(this.pcmQueue.length * 2, this.pcmQueueLen + downsampled.length),
+      );
+      nextBuf.set(this.pcmQueue.subarray(0, this.pcmQueueLen), 0);
+      this.pcmQueue = nextBuf;
+    }
+    this.pcmQueue.set(downsampled, this.pcmQueueLen);
+    this.pcmQueueLen += downsampled.length;
+
+    while (this.pcmQueueLen >= VOICE_FRAME_SAMPLES) {
+      const frame = this.pcmQueue.slice(0, VOICE_FRAME_SAMPLES);
+      this.pcmQueue.copyWithin(0, VOICE_FRAME_SAMPLES, this.pcmQueueLen);
+      this.pcmQueueLen -= VOICE_FRAME_SAMPLES;
+      this.processAndTransmitFrame(frame);
+    }
+  }
+
+  private processAndTransmitFrame(frame: Float32Array): void {
+    const now = performance.now();
+    const rms = computeFrameRms(frame);
+    this.lastLocalRms = rms;
+
+    const voiceActive = rms >= MIC_VAD_OPEN_RMS;
+    if (voiceActive) {
+      this.lastLocalVoiceAt = now;
+    }
+
+    const withinHangover = now - this.lastLocalVoiceAt <= MIC_VAD_HOLD_MS;
+    const isSelfSpeaking = withinHangover;
+
+    if (this.selfPlayerId && Boolean(this.speakingIds[this.selfPlayerId]) !== isSelfSpeaking) {
+      this.speakingIds[this.selfPlayerId] = isSelfSpeaking;
+      this.emit();
+    }
+
+    if (!withinHangover) {
+      if (this.wasTransmitting) {
+        // Send one gentle 4ms fade-out tail frame so receiver closes burst with zero click
+        const tailLen = Math.min(64, frame.length);
+        for (let i = 0; i < tailLen; i++) {
+          frame[i] *= 1 - i / tailLen;
+        }
+        for (let i = tailLen; i < frame.length; i++) {
+          frame[i] = 0;
+        }
+        const tailPacket = encodeVoiceFrame(frame, this.txSeq++ & 0xffff);
+        this.sendVoiceFrame?.(tailPacket);
+        this.wasTransmitting = false;
+      }
+      return;
+    }
+
+    this.wasTransmitting = true;
+    const packet = encodeVoiceFrame(frame, this.txSeq++ & 0xffff);
+    this.sendVoiceFrame?.(packet);
+  }
+
+  private startSameDeviceChannel(): void {
+    if (typeof BroadcastChannel === 'undefined' || !this.roomCode || !this.selfPlayerId) {
+      return;
+    }
+    this.stopSameDeviceChannel();
+
+    try {
+      const ch = new BroadcastChannel(SAME_HOST_CHANNEL);
+      this.broadcastChannel = ch;
+      const roomCode = this.roomCode;
+      const selfId = this.selfPlayerId;
+
+      ch.onmessage = (ev: MessageEvent<{ kind?: string; roomCode?: string; playerId?: string }>) => {
+        const data = ev.data;
+        if (!data || data.roomCode !== roomCode || !data.playerId || data.playerId === selfId) {
+          return;
+        }
+        if (data.kind === 'HELLO' || data.kind === 'ACK') {
+          this.sameDevicePeerIds.add(data.playerId);
+          if (!this.userUnmutedOverrides.has(data.playerId)) {
+            const changed = this.autoMutedPeers.get(data.playerId) !== 'same-device';
+            this.autoMutedPeers.set(data.playerId, 'same-device');
+            this.applyPeerGain(data.playerId);
+            if (changed) this.emit();
+          }
+          if (data.kind === 'HELLO') {
+            ch.postMessage({ kind: 'ACK', roomCode, playerId: selfId });
+          }
+        }
+      };
+
+      ch.postMessage({ kind: 'HELLO', roomCode, playerId: selfId });
+    } catch {
+      // BroadcastChannel may be unavailable in restricted contexts
+    }
+  }
+
+  private stopSameDeviceChannel(): void {
+    if (this.broadcastChannel) {
+      try {
+        this.broadcastChannel.close();
+      } catch {
+        // ignore
+      }
+      this.broadcastChannel = null;
+    }
+  }
+
+  private startMonitorLoop(): void {
+    this.stopMonitorLoop();
+    // Lightweight 8 Hz speaking-decay & anti-howling circuit breaker (zero audio-thread cost)
+    this.monitorTimer = setInterval(() => {
+      if (!this.joined) return;
+      const now = performance.now();
+      let changed = false;
+
+      if (this.selfPlayerId && this.speakingIds[this.selfPlayerId]) {
+        if (this.selfMuted || now - this.lastLocalVoiceAt > MIC_VAD_HOLD_MS) {
+          this.speakingIds[this.selfPlayerId] = false;
+          changed = true;
+        }
+      }
+
+      const localSaturated = !this.selfMuted && this.lastLocalRms >= HOWLING_RMS_THRESHOLD;
+
+      for (const [peerId, peer] of this.peers) {
+        if (this.speakingIds[peerId] && now - peer.lastVoiceAt > REMOTE_SPEAKING_HOLD_MS) {
+          this.speakingIds[peerId] = false;
+          changed = true;
+        }
+
+        const remoteRecent = now - peer.lastPacketAt < 250;
+        const remoteSaturated =
+          remoteRecent &&
+          !this.isPeerEffectivelyMuted(peerId) &&
+          peer.lastRms >= HOWLING_RMS_THRESHOLD;
+
+        if (localSaturated && remoteSaturated) {
+          peer.howlingTicks += 1;
+          if (
+            peer.howlingTicks >= HOWLING_TRIP_TICKS &&
+            !this.userUnmutedOverrides.has(peerId)
+          ) {
+            this.autoMutedPeers.set(peerId, 'howling');
+            this.applyPeerGain(peerId);
+            peer.howlingTicks = 0;
+            changed = true;
+          }
+        } else {
+          peer.howlingTicks = Math.max(0, peer.howlingTicks - 1);
+        }
+      }
+
+      if (changed) {
+        this.emit();
+      }
+    }, 125);
+  }
+
+  private stopMonitorLoop(): void {
+    if (this.monitorTimer) {
+      clearInterval(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+  }
+
+  private stopMicrophoneCapture(): void {
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.workletNode = null;
+    }
+    if (this.scriptNode) {
+      try {
+        this.scriptNode.onaudioprocess = null;
+        this.scriptNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.scriptNode = null;
+    }
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micSourceNode = null;
+    }
+    if (this.silentSinkGain) {
+      try {
+        this.silentSinkGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentSinkGain = null;
+    }
+    if (this.localStream) {
+      for (const track of this.localStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      this.localStream = null;
+    }
+  }
+
+  private cleanupAllAudio(): void {
+    this.stopMicrophoneCapture();
+
+    for (const peer of this.peers.values()) {
+      try {
+        peer.gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.peers.clear();
+
+    if (this.outputAudioEl) {
+      try {
+        this.outputAudioEl.pause();
+        this.outputAudioEl.srcObject = null;
+        this.outputAudioEl.remove();
+      } catch {
+        // ignore
+      }
+      this.outputAudioEl = null;
+    }
+    this.outputDestNode = null;
+    this.masterCompressor = null;
+
+    if (this.audioCtx) {
+      try {
+        void this.audioCtx.close();
+      } catch {
+        // ignore
+      }
+      this.audioCtx = null;
+    }
+  }
 }
 
-export const voiceEngine = new VoiceEngine();
+export const voiceEngine = new ServerRelayedVoiceEngine();

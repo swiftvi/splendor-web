@@ -8,16 +8,6 @@ export interface SeatVoiceState {
   muted: boolean;
 }
 
-export type VoiceSignalPayload =
-  | { kind: 'offer'; sdp: string }
-  | { kind: 'answer'; sdp: string }
-  | {
-      kind: 'ice';
-      candidate: string;
-      sdpMid: string | null;
-      sdpMLineIndex: number | null;
-    };
-
 export interface RoomSeat {
   seatIndex: number;
   playerId: string;
@@ -27,7 +17,7 @@ export interface RoomSeat {
   isHost: boolean;
   /** Latest smoothed round-trip latency in ms (null for AI or not yet measured) */
   latencyMs: number | null;
-  /** Live WebRTC voice channel state for this player */
+  /** Live server-relayed voice channel state for this player */
   voiceJoined: boolean;
   voiceMuted: boolean;
 }
@@ -54,12 +44,7 @@ export type ClientMessage =
   | { type: 'REMATCH' }
   | { type: 'LEAVE_ROOM' }
   | { type: 'PING'; ts: number; rttMs?: number }
-  | { type: 'VOICE_STATE'; joined: boolean; muted: boolean }
-  | {
-      type: 'VOICE_SIGNAL';
-      targetPlayerId: string;
-      signal: VoiceSignalPayload;
-    };
+  | { type: 'VOICE_STATE'; joined: boolean; muted: boolean };
 
 export type ServerMessage =
   | {
@@ -93,11 +78,6 @@ export type ServerMessage =
   | {
       type: 'VOICE_ROSTER';
       states: Record<string, SeatVoiceState>;
-    }
-  | {
-      type: 'VOICE_SIGNAL';
-      fromPlayerId: string;
-      signal: VoiceSignalPayload;
     }
   | { type: 'ROOM_LEFT' }
   | { type: 'ERROR'; message: string }

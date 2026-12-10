@@ -12,10 +12,13 @@
  * cleanly with zero mid-load swapchain reallocations.
  */
 
+import { detectIsMobileUserAgent, detectIsTouchDevice } from '../utils/device';
+
 export type GpuTier = 'high' | 'balanced';
 
 export interface GpuProfile {
   tier: GpuTier;
+  isMobile: boolean;
   rendererName: string;
   /** Maximum effective Canvas pixel ratio */
   maxDpr: number;
@@ -101,10 +104,20 @@ function probeWebGLRendererName(): string {
   }
 }
 
-function classifyGpuTier(rendererName: string): GpuTier {
+function detectIsMobileHardware(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (detectIsMobileUserAgent()) return true;
+  const minSide = Math.min(window.innerWidth || 1280, window.innerHeight || 720);
+  return detectIsTouchDevice() && minSide <= 540;
+}
+
+function classifyGpuTier(rendererName: string, isMobile: boolean): GpuTier {
   const override = readQueryOverride();
   if (override) return override;
 
+  if (isMobile) {
+    return 'balanced';
+  }
   if (INTEGRATED_OR_SOFTWARE_RE.test(rendererName)) {
     return 'balanced';
   }
@@ -134,16 +147,20 @@ let cachedProfile: GpuProfile | null = null;
 export function getGpuProfile(): GpuProfile {
   if (cachedProfile) return cachedProfile;
 
+  const isMobile = detectIsMobileHardware();
   const rendererName = probeWebGLRendererName();
-  const tier = classifyGpuTier(rendererName);
+  const tier = classifyGpuTier(rendererName, isMobile);
 
   cachedProfile =
     tier === 'balanced'
       ? {
           tier: 'balanced',
+          isMobile,
           rendererName,
-          maxDpr: 1.25,
-          maxCanvasPixels: 2_350_000,
+          // Phones have small logical screens (~390x844), so 1.75x DPR stays razor-sharp (~1.0M-1.8M px)
+          // while desktop integrated GPUs stay capped at 1.25x (~2.35M px) to avoid 4K MSAA stalls.
+          maxDpr: isMobile ? 1.75 : 1.25,
+          maxCanvasPixels: isMobile ? 2_100_000 : 2_350_000,
           shadowMode: 'basic',
           shadowMapSize: 512,
           cardSupersample: 1.0,
@@ -154,11 +171,12 @@ export function getGpuProfile(): GpuProfile {
           cardAnisotropy: 4,
           defaultAnisotropy: 2,
           dataAnisotropy: 1,
-          mapLodBias: -0.15,
+          mapLodBias: isMobile ? -0.25 : -0.15,
           enableCameraParallax: false,
         }
       : {
           tier: 'high',
+          isMobile: false,
           rendererName,
           maxDpr: 2.0,
           maxCanvasPixels: 6_000_000,

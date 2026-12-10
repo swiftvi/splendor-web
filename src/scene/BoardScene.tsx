@@ -569,7 +569,7 @@ export function BoardScene() {
         camera={{
           fov: 38,
           near: 0.1,
-          far: 80,
+          far: 110,
           position: [TABLE_CENTER_X, 14.4, 0.31],
         }}
         gl={{
@@ -580,7 +580,7 @@ export function BoardScene() {
         }}
       >
         <color attach="background" args={['#110d0a']} />
-        <fog attach="fog" args={['#110d0a', 28, 52]} />
+        <fog attach="fog" args={['#110d0a', 54, 96]} />
 
         <RenderDemandDriver />
         <SceneLighting shadowMapSize={gpuProfile.shadowMapSize} />

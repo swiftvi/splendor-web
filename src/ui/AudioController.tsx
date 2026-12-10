@@ -260,7 +260,7 @@ export function AudioControllerButton() {
           role="dialog"
           aria-label="音量与音效控制面板"
           style={{ transformOrigin: 'top right' }}
-          className="absolute right-0 top-full mt-2.5 z-50 w-[264px] hud-action-shadow hud-popover-enter"
+          className="absolute right-0 top-full mt-2.5 z-50 w-[264px] max-w-[calc(100vw-20px)] hud-action-shadow hud-popover-enter"
         >
           <div className="relative">
             {/* 45-degree chamfered ebony-velvet & hammered antique-brass body */}

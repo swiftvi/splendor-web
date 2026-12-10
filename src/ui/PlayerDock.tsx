@@ -17,6 +17,8 @@ import {
   selectCanLocalHumanAct,
   useGameStore,
 } from '../store/useGameStore';
+import { useDeviceLayout } from '../utils/device';
+import { MobilePlayerDock } from './MobileHud';
 import { useActiveDockImpacts } from './CelebrationOverlay';
 import { GemCutIcon } from './GemBadge';
 import { formatLatencyMs, getLatencyToneClass } from './latencyFormat';
@@ -950,6 +952,14 @@ function ReserveSlot({
 }
 
 export function PlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
+  const { isMobile } = useDeviceLayout();
+  if (isMobile) {
+    return <MobilePlayerDock primaryPlayerIndex={primaryPlayerIndex} />;
+  }
+  return <DesktopPlayerDock primaryPlayerIndex={primaryPlayerIndex} />;
+}
+
+function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   const game = useGameStore((s) => s.game);
   const connectionMode = useGameStore((s) => s.connectionMode);
   const localRttMs = useGameStore((s) => s.localRttMs);

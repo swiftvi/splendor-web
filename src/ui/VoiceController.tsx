@@ -146,7 +146,7 @@ export function VoiceControllerButton() {
           role="dialog"
           aria-label="联机语音控制面板"
           style={{ transformOrigin: 'top right' }}
-          className="absolute right-0 top-full mt-2.5 z-50 w-[296px] whitespace-normal hud-action-shadow hud-popover-enter"
+          className="absolute right-0 top-full mt-2.5 z-50 w-[296px] max-w-[calc(100vw-20px)] whitespace-normal hud-action-shadow hud-popover-enter"
         >
           <div className="relative">
             {/* 45-degree chamfered ebony-velvet & hammered antique-brass frame */}

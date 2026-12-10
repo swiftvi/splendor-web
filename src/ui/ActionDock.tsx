@@ -32,6 +32,7 @@ import {
   validateTakeTokens,
 } from '../game-core';
 import { getCardArtUrl, getNobleArtUrl } from '../scene/textures/artCatalog';
+import { useDeviceLayout } from '../utils/device';
 import {
   selectCanLocalHumanAct,
   selectPrimaryPlayerIndex,
@@ -189,8 +190,17 @@ function FloatingStage({
     };
   }, []);
 
+  const { isMobilePortrait, isMobileLandscape } = useDeviceLayout();
+  const bottomClass = isMobilePortrait
+    ? 'bottom-[178px]'
+    : isMobileLandscape
+      ? 'bottom-[56px]'
+      : 'bottom-[96px]';
+
   return (
-    <div className="fixed bottom-[96px] inset-x-0 z-30 pointer-events-none flex justify-center px-3">
+    <div
+      className={`fixed ${bottomClass} inset-x-0 z-30 pointer-events-none flex justify-center px-3`}
+    >
       <div
         className={`origin-bottom transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
           mounted
@@ -547,7 +557,7 @@ function NobleInspectModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`relative w-full max-w-[688px] guild-charter rounded-[18px] px-5 py-4 sm:px-6 sm:py-5 text-[#f5ede0] overscroll-contain transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+        className={`relative w-full max-w-[688px] max-h-[88dvh] overflow-y-auto guild-charter rounded-[18px] px-4 py-4 sm:px-6 sm:py-5 text-[#f5ede0] overscroll-contain transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
           mounted
             ? 'opacity-100 motion-safe:translate-y-0 motion-safe:scale-100'
             : 'opacity-0 motion-safe:translate-y-3 motion-safe:scale-[0.96]'
@@ -855,7 +865,7 @@ function ReservedCardInspectModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`relative w-full max-w-[564px] guild-charter rounded-[18px] p-5 sm:p-6 text-[#f5ede0] overscroll-contain transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+        className={`relative w-full max-w-[564px] max-h-[88dvh] overflow-y-auto guild-charter rounded-[18px] p-4 sm:p-6 text-[#f5ede0] overscroll-contain transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
           mounted
             ? 'opacity-100 motion-safe:translate-y-0 motion-safe:scale-100'
             : 'opacity-0 motion-safe:translate-y-3 motion-safe:scale-[0.96]'

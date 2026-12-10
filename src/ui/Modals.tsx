@@ -14,7 +14,6 @@ import {
   Minus,
   Plus,
   RotateCcw,
-  Smartphone,
   Trophy,
   User,
   Users,
@@ -36,6 +35,7 @@ import {
   getTotalTokens,
 } from '../game-core';
 import { DEFAULT_PLAYERS, useGameStore } from '../store/useGameStore';
+import { useDeviceLayout } from '../utils/device';
 import {
   MAX_ROOM_PLAYERS,
   MIN_ROOM_PLAYERS,
@@ -123,11 +123,11 @@ function GuildCharter({
   children: ReactNode;
 }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[4px] p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[4px] p-3 sm:p-4">
       <div
         role="dialog"
         aria-modal="true"
-        className={`relative w-full ${maxWidth} guild-charter rounded-[14px] p-6 sm:p-7 text-[#f2ead9] overscroll-contain`}
+        className={`relative w-full ${maxWidth} max-h-[88dvh] overflow-y-auto guild-charter rounded-[14px] p-4 sm:p-7 text-[#f2ead9] overscroll-contain`}
       >
         {/* Engraved antique-brass corner filigree brackets */}
         <span
@@ -1437,6 +1437,7 @@ export function VictoryModal() {
 
 export function ToastBanner() {
   const toast = useGameStore((s) => s.toast);
+  const { isMobilePortrait, isMobileLandscape } = useDeviceLayout();
   if (!toast) return null;
 
   const toneStyle =
@@ -1446,10 +1447,18 @@ export function ToastBanner() {
         ? 'border-[#d9be78]/52 text-[#f0dca8]'
         : 'border-[#e6d5b2]/18 text-[#f2ead9]';
 
+  const topClass = isMobilePortrait
+    ? 'top-[108px]'
+    : isMobileLandscape
+      ? 'top-[48px]'
+      : 'top-[74px]';
+
   return (
-    <div className="fixed top-[74px] left-1/2 -translate-x-1/2 z-40 pointer-events-none">
+    <div
+      className={`fixed ${topClass} left-1/2 -translate-x-1/2 z-40 pointer-events-none max-w-[92vw]`}
+    >
       <div
-        className={`hud-glass-elevated px-4 py-2 rounded-full text-[12px] font-medium tracking-wide whitespace-nowrap ${toneStyle}`}
+        className={`hud-glass-elevated px-4 py-2 rounded-full text-[12px] font-medium tracking-wide whitespace-nowrap truncate ${toneStyle}`}
       >
         {toast.text}
       </div>
@@ -1458,15 +1467,6 @@ export function ToastBanner() {
 }
 
 export function PortraitOrientationHint() {
-  return (
-    <div className="fixed bottom-[96px] right-3 z-20 hidden max-sm:portrait:flex items-center gap-1.5 hud-glass px-3.5 py-1.5 rounded-full text-[11px] text-[#e2c57a] pointer-events-none">
-      <Smartphone
-        size={13.5}
-        strokeWidth={1.65}
-        absoluteStrokeWidth
-        className="rotate-90"
-      />
-      <span>横屏游玩桌面视野更佳</span>
-    </div>
-  );
+  // Mobile portrait now has a dedicated, full-width playable layout; no intrusive overlay needed.
+  return null;
 }

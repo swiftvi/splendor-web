@@ -34,6 +34,8 @@ import {
   selectIsLocalPassAndPlay,
   useGameStore,
 } from '../store/useGameStore';
+import { useDeviceLayout } from '../utils/device';
+import { MobileTopBar } from './MobileHud';
 import { AudioControllerButton } from './AudioController';
 import { useActiveDockImpacts } from './CelebrationOverlay';
 import { GemCutIcon, TabletopCardPlaque } from './GemBadge';
@@ -1631,6 +1633,14 @@ function CameraPresetButton() {
 }
 
 export function TopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
+  const { isMobile } = useDeviceLayout();
+  if (isMobile) {
+    return <MobileTopBar primaryPlayerIndex={primaryPlayerIndex} />;
+  }
+  return <DesktopTopBar primaryPlayerIndex={primaryPlayerIndex} />;
+}
+
+function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   const game = useGameStore((s) => s.game);
   const connectionMode = useGameStore((s) => s.connectionMode);
   const room = useGameStore((s) => s.room);

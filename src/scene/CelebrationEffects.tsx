@@ -28,6 +28,7 @@ import {
   sharedRoundedNobleGeo,
 } from './textures/cardArtTextures';
 import { getSoftRectShadowTexture } from './textures/shadowTextures';
+import { getPlayerSeatScreenPoint } from '../ui/seatAnchors';
 
 // ---------------------------------------------------------------------------
 // Module-level shared geometries, materials, scratch math & cached VFX maps
@@ -39,6 +40,13 @@ const scratchColor = new THREE.Color();
 const scratchVecA = new THREE.Vector3();
 const scratchVecB = new THREE.Vector3();
 const scratchVecC = new THREE.Vector3();
+const scratchNdc = new THREE.Vector3();
+const scratchDir = new THREE.Vector3();
+const scratchTarget = new THREE.Vector3();
+const scratchApex = new THREE.Vector3();
+const scratchCtrl = new THREE.Vector3();
+const scratchStart = new THREE.Vector3();
+const scratchBoardCenter = new THREE.Vector3(0, 0, 0.11);
 
 const GEM_VFX_ACCENT: Record<GemColor, string> = {
   white: '#eef6ff',
@@ -765,8 +773,26 @@ function PurchasedCardVfx({ effect }: { effect: CardPurchaseEffect }) {
 // 2. Noble Royal Visit 3D Coronation VFX
 // ---------------------------------------------------------------------------
 
-const NOBLE_PARTICLE_COUNT = 42;
-const NOBLE_TRAIL_COUNT = 16;
+const NOBLE_PARTICLE_COUNT = 56;
+const NOBLE_TRAIL_COUNT = 28;
+
+function evalQuadBezierVec(
+  p0: THREE.Vector3,
+  p1: THREE.Vector3,
+  p2: THREE.Vector3,
+  t: number,
+  out: THREE.Vector3,
+): THREE.Vector3 {
+  const mt = 1 - t;
+  const a = mt * mt;
+  const b = 2 * mt * t;
+  const c = t * t;
+  return out.set(
+    a * p0.x + b * p1.x + c * p2.x,
+    a * p0.y + b * p1.y + c * p2.y,
+    a * p0.z + b * p1.z + c * p2.z,
+  );
+}
 
 function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
   const plaqueGroupRef = useRef<THREE.Group>(null);
@@ -774,6 +800,8 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
   const shadowMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const originRingRef = useRef<THREE.Mesh>(null);
   const originRingMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const arrivalRingRef = useRef<THREE.Mesh>(null);
+  const arrivalRingMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const sunburstRef = useRef<THREE.Mesh>(null);
   const sunburstMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const haloRingARef = useRef<THREE.Mesh>(null);
@@ -793,21 +821,10 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
     return createBurstSeeds(NOBLE_PARTICLE_COUNT, NOBLE_TRAIL_COUNT, hash);
   }, [effect.id]);
 
-  // Center-stage royal showcase apex & graceful Bezier curve to recipient's Prestige Shield
-  const pathMeta = useMemo(() => {
-    const start: [number, number, number] = [
-      effect.from[0],
-      effect.from[1] + 0.08,
-      effect.from[2],
-    ];
-    const apex: [number, number, number] = [0.0, 3.15, -0.32];
-    const ctrl: [number, number, number] = [
-      THREE.MathUtils.lerp(apex[0], effect.to[0], 0.42),
-      2.6,
-      THREE.MathUtils.lerp(apex[2], effect.to[2], 0.48),
-    ];
-    return { start, apex, ctrl };
-  }, [effect.from, effect.to]);
+  const startPos = useMemo<[number, number, number]>(
+    () => [effect.from[0], effect.from[1] + 0.01, effect.from[2]],
+    [effect.from],
+  );
 
   const { materials, faceMat, glintTex } = useMemo(() => {
     const tex = getNobleTextureV2(effect.noble);
@@ -845,8 +862,8 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
   useEffect(() => {
     const mesh = particlesRef.current;
     if (!mesh) return;
-    const paleGold = new THREE.Color('#fff1c4');
-    const antiqueGold = new THREE.Color('#e8bc54');
+    const paleGold = new THREE.Color('#fff2c8');
+    const antiqueGold = new THREE.Color('#f0c050');
     for (let i = 0; i < seeds.length; i++) {
       scratchColor.copy(i % 2 === 0 ? paleGold : antiqueGold);
       mesh.setColorAt(i, scratchColor);
@@ -859,25 +876,30 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
   const sparkleTex = useMemo(() => getSparkleMoteTexture(), []);
   const shadowTex = useMemo(() => getSoftRectShadowTexture('lifted'), []);
 
-  useFrame(({ camera }) => {
+  useFrame(({ camera, size }) => {
     const scaleTime = useGameStore.getState().vfxTimeScale;
-    const elapsed = ((performance.now() - effect.createdAt) / 1000) * scaleTime;
+    const rawElapsed = ((performance.now() - effect.createdAt) / 1000) * scaleTime;
+    const delaySec = effect.startDelayMs / 1000;
+    const elapsed = rawElapsed - delaySec;
     const totalDur = NOBLE_VISIT_FLIGHT_MS / 1000;
 
-    // Choreographed timeline (seconds):
-    //   0.00 -> 0.56 : Royal ascent from top-row slot to center-stage showcase
-    //   0.56 -> 1.32 : Ceremonial hover with rotating 24k filigree halo & candlelight
-    //   1.32 -> 1.94 : Majestic procession swoop into recipient's Prestige Shield
-    //   1.94 -> 2.18 : Serene gold-leaf trail dissolve
-    const ascendEnd = 0.56;
-    const hoverEnd = 1.32;
-    const landEnd = 1.94;
+    // Choreographed timeline (seconds relative to delaySec):
+    //  -delaySec -> 0.00 : Anticipation charge right in the noble's original slot (no premature vanish!)
+    //   0.00 -> 0.46     : Royal ascent from top-row slot to camera-centered showcase
+    //   0.46 -> 1.16     : Ceremonial hover + rotating 24k halos + directional comet preview toward recipient
+    //   1.16 -> 1.86     : Full-visibility sweeping swoop directly onto recipient's exact live HUD seat
+    //   1.76 -> 2.12     : Arrival golden seal burst on recipient seat & gentle trail dissolve
+    const ascendEnd = 0.46;
+    const hoverEnd = 1.16;
+    const landEnd = 1.86;
 
     const plaque = plaqueGroupRef.current;
     const shadow = shadowRef.current;
     const shadowMat = shadowMatRef.current;
     const originRing = originRingRef.current;
     const originRingMat = originRingMatRef.current;
+    const arrivalRing = arrivalRingRef.current;
+    const arrivalRingMat = arrivalRingMatRef.current;
     const sunburst = sunburstRef.current;
     const sunburstMat = sunburstMatRef.current;
     const haloA = haloRingARef.current;
@@ -889,10 +911,11 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
     const royalLight = royalLightRef.current;
     const particles = particlesRef.current;
 
-    if (elapsed >= totalDur + 0.32) {
+    if (elapsed >= totalDur + 0.3) {
       if (plaque) plaque.visible = false;
       if (shadow) shadow.visible = false;
       if (originRing) originRing.visible = false;
+      if (arrivalRing) arrivalRing.visible = false;
       if (sunburst) sunburst.visible = false;
       if (haloA) haloA.visible = false;
       if (haloB) haloB.visible = false;
@@ -901,112 +924,180 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
       return;
     }
 
+    // Resolve exact live 3D destination by unprojecting the recipient's real DOM seat coordinates
+    scratchStart.set(startPos[0], startPos[1], startPos[2]);
+    const camDist = Math.max(6.5, camera.position.distanceTo(scratchBoardCenter));
+    const flightPlaneDist = THREE.MathUtils.clamp(camDist * 0.76, 5.4, 19.0);
+    const seatPt = getPlayerSeatScreenPoint(effect.playerId);
+
+    let seatNdcX = 0;
+    let seatNdcY = effect.playerIndex === 0 ? -0.82 : 0.82;
+    if (seatPt) {
+      seatNdcX = THREE.MathUtils.clamp(
+        (seatPt.x / Math.max(1, size.width)) * 2 - 1,
+        -0.96,
+        0.96,
+      );
+      seatNdcY = THREE.MathUtils.clamp(
+        -(seatPt.y / Math.max(1, size.height)) * 2 + 1,
+        -0.94,
+        0.94,
+      );
+      scratchNdc.set(seatNdcX, seatNdcY, 0.5).unproject(camera);
+      scratchDir.copy(scratchNdc).sub(camera.position).normalize();
+      scratchTarget.copy(camera.position).addScaledVector(scratchDir, flightPlaneDist);
+    } else {
+      scratchTarget.set(effect.to[0], effect.to[1] + 0.45, effect.to[2]);
+    }
+
+    // Camera-centered showcase apex biased gently (14%) toward the recipient's seat direction
+    const apexNdcX = seatNdcX * 0.14;
+    const apexNdcY = THREE.MathUtils.clamp(0.02 + seatNdcY * 0.1, -0.14, 0.14);
+    scratchNdc.set(apexNdcX, apexNdcY, 0.5).unproject(camera);
+    scratchDir.copy(scratchNdc).sub(camera.position).normalize();
+    scratchApex.copy(camera.position).addScaledVector(scratchDir, flightPlaneDist);
+
+    // Graceful outward-bowed control point for the final swoop into the recipient's seat
+    scratchCtrl.lerpVectors(scratchApex, scratchTarget, 0.46);
+    scratchCtrl.y += 0.55;
+    if (Math.abs(seatNdcX) < 0.25) {
+      // Top or bottom seat: subtle lateral S-arc so the flight reads dynamically against vertical columns
+      scratchCtrl.x += (effect.from[0] >= 0 ? 0.55 : -0.55);
+    }
+
+    // Gentle forward tilt in classic/dramatic perspectives so the portrait always faces the viewer
+    const camPolar = Math.atan2(
+      Math.hypot(camera.position.x, camera.position.z - 0.11),
+      Math.max(0.2, camera.position.y),
+    );
+    const viewerTiltX = camPolar * 0.42;
+
     // 1. Physical 3D Noble Plaque Choreography
     let showcaseEnvelope = 0;
     if (plaque) {
-      if (elapsed < landEnd) {
+      if (elapsed < 0) {
+        // Phase A: Grounded anticipation charge right in original slot while card purchase completes
+        const chargeU = delaySec > 0 ? THREE.MathUtils.clamp(rawElapsed / delaySec, 0, 1) : 1;
+        const pulse = Math.sin(chargeU * Math.PI);
+        plaque.visible = true;
+        plaque.position.set(
+          scratchStart.x,
+          scratchStart.y + chargeU * 0.09 + pulse * 0.04,
+          scratchStart.z,
+        );
+        const s = 1.0 + chargeU * 0.06 + pulse * 0.03;
+        plaque.scale.set(s, 1, s);
+        plaque.rotation.set(chargeU * 0.06, 0, 0);
+        faceMat.opacity = 1;
+        showcaseEnvelope = chargeU * 0.18;
+      } else if (elapsed < landEnd) {
         plaque.visible = true;
 
         if (elapsed < ascendEnd) {
           const u = THREE.MathUtils.clamp(elapsed / ascendEnd, 0, 1);
           const easeOut = 1 - Math.pow(1 - u, 3);
           plaque.position.set(
-            THREE.MathUtils.lerp(pathMeta.start[0], pathMeta.apex[0], easeOut),
-            THREE.MathUtils.lerp(pathMeta.start[1], pathMeta.apex[1], easeOut) +
-              Math.sin(u * Math.PI) * 0.42,
-            THREE.MathUtils.lerp(pathMeta.start[2], pathMeta.apex[2], easeOut),
+            THREE.MathUtils.lerp(scratchStart.x, scratchApex.x, easeOut),
+            THREE.MathUtils.lerp(scratchStart.y, scratchApex.y, easeOut) +
+              Math.sin(u * Math.PI) * 0.36,
+            THREE.MathUtils.lerp(scratchStart.z, scratchApex.z, easeOut),
           );
-          const s = THREE.MathUtils.lerp(1.02, 1.48, easeOut);
+          const s = THREE.MathUtils.lerp(1.06, 1.38, easeOut);
           plaque.scale.set(s, 1, s);
           plaque.rotation.set(
-            Math.sin(u * Math.PI) * 0.14,
-            Math.sin(u * Math.PI) * 0.08,
-            Math.sin(u * Math.PI) * -0.05,
+            viewerTiltX * easeOut + Math.sin(u * Math.PI) * 0.12,
+            Math.sin(u * Math.PI) * (seatNdcX >= 0 ? -0.07 : 0.07),
+            Math.sin(u * Math.PI) * (seatNdcX >= 0 ? -0.04 : 0.04),
           );
           faceMat.opacity = 1;
-          showcaseEnvelope = THREE.MathUtils.smoothstep(u, 0.35, 1.0);
+          showcaseEnvelope = THREE.MathUtils.lerp(0.18, 1.0, THREE.MathUtils.smoothstep(u, 0.15, 0.95));
         } else if (elapsed < hoverEnd) {
           const u = THREE.MathUtils.clamp(
             (elapsed - ascendEnd) / (hoverEnd - ascendEnd),
             0,
             1,
           );
-          const breath = Math.sin(u * Math.PI * 2) * 0.04;
+          const breath = Math.sin(u * Math.PI * 2) * 0.035;
+          // In the final 35% of showcase hover, gently lean & drift toward recipient seat to telegraph target
+          const telegraph = THREE.MathUtils.smoothstep(u, 0.62, 1.0);
           plaque.position.set(
-            pathMeta.apex[0],
-            pathMeta.apex[1] + breath,
-            pathMeta.apex[2],
+            THREE.MathUtils.lerp(scratchApex.x, scratchTarget.x, telegraph * 0.06),
+            scratchApex.y + breath,
+            THREE.MathUtils.lerp(scratchApex.z, scratchTarget.z, telegraph * 0.06),
           );
-          const s = 1.48 + Math.sin(u * Math.PI) * 0.05;
+          const s = 1.38 + Math.sin(u * Math.PI) * 0.045;
           plaque.scale.set(s, 1, s);
           plaque.rotation.set(
-            Math.sin(u * Math.PI * 1.5) * 0.035,
-            Math.sin(u * Math.PI) * 0.03,
-            Math.cos(u * Math.PI * 1.5) * 0.025,
+            viewerTiltX + Math.sin(u * Math.PI * 1.5) * 0.03,
+            -seatNdcX * 0.09 * telegraph,
+            -seatNdcX * 0.08 * telegraph,
           );
           faceMat.opacity = 1;
           showcaseEnvelope = 1;
         } else {
+          // Phase D: Full-visibility sweeping procession flight straight into recipient's HUD seat
           const u = THREE.MathUtils.clamp(
             (elapsed - hoverEnd) / (landEnd - hoverEnd),
             0,
             1,
           );
           const flyT = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
-          evalQuadBezier(
-            pathMeta.apex,
-            pathMeta.ctrl,
-            effect.to,
+          evalQuadBezierVec(
+            scratchApex,
+            scratchCtrl,
+            scratchTarget,
             flyT,
             scratchVecC,
           );
           plaque.position.copy(scratchVecC);
-          const baseNarrow = THREE.MathUtils.lerp(1.48, 0.44, Math.pow(u, 1.25));
-          const tuckScale = u > 0.86 ? THREE.MathUtils.lerp(1, 0.22, (u - 0.86) / 0.14) : 1;
-          const s = baseNarrow * tuckScale;
-          plaque.scale.set(s, tuckScale, s);
-          const dx = effect.to[0] - pathMeta.apex[0];
+          // Stay boldly readable until the final 12% right ON TOP of the recipient's seat
+          const baseScale = THREE.MathUtils.lerp(1.38, 0.56, Math.pow(u, 1.15));
+          const tuckScale =
+            u > 0.88 ? THREE.MathUtils.lerp(1, 0.34, (u - 0.88) / 0.12) : 1;
+          const s = baseScale * tuckScale;
+          plaque.scale.set(s, Math.max(0.35, tuckScale), s);
           const bankZ =
-            THREE.MathUtils.clamp(-dx * 0.075, -0.32, 0.32) *
+            THREE.MathUtils.clamp(-seatNdcX * 0.34, -0.34, 0.34) *
             Math.sin(u * Math.PI);
           plaque.rotation.set(
-            THREE.MathUtils.lerp(0.02, 0.24, u),
-            bankZ * 0.32,
+            viewerTiltX + THREE.MathUtils.lerp(0.02, 0.18, u),
+            bankZ * 0.28,
             bankZ,
           );
           faceMat.opacity =
-            u > 0.84 ? THREE.MathUtils.clamp((1 - u) / 0.16, 0, 1) : 1;
-          showcaseEnvelope = 1 - THREE.MathUtils.smoothstep(u, 0.0, 0.42);
+            u > 0.88 ? THREE.MathUtils.clamp((1 - u) / 0.12, 0, 1) : 1;
+          showcaseEnvelope = 1 - THREE.MathUtils.smoothstep(u, 0.0, 0.36);
         }
 
-        // Slow majestic gold-leaf specular sweep across the Noble oil portrait
+        // Majestic gold-leaf specular sweep across the Noble oil portrait
         if (glint && glintMat) {
-          const gU = THREE.MathUtils.clamp((elapsed - 0.42) / 0.72, 0, 1);
+          const gU = THREE.MathUtils.clamp((elapsed - 0.32) / 0.68, 0, 1);
           if (gU > 0 && gU < 1) {
             glint.visible = true;
             const sweep = THREE.MathUtils.lerp(-0.95, 0.95, gU);
             glintTex.offset.set(sweep, -sweep * 0.65);
-            glintMat.opacity = Math.sin(gU * Math.PI) * 0.88;
+            glintMat.opacity = Math.sin(gU * Math.PI) * 0.9;
           } else {
             glint.visible = false;
           }
         }
 
-        // Grounded soft penumbra shadow beneath the ascending & gliding plaque
+        // Grounded soft penumbra shadow beneath the plaque while over the table
         if (shadow && shadowMat) {
           const lift = Math.max(0, plaque.position.y - 0.04);
           const onTableFade =
-            1 - THREE.MathUtils.smoothstep(Math.abs(plaque.position.z), 3.2, 4.5);
-          const sScale = 1.1 + lift * 0.32;
+            (1 - THREE.MathUtils.smoothstep(Math.abs(plaque.position.z), 3.3, 4.7)) *
+            (1 - THREE.MathUtils.smoothstep(Math.abs(plaque.position.x), 5.2, 6.8));
+          const sScale = 1.05 + lift * 0.28;
           shadow.visible = onTableFade > 0.02;
           shadow.position.set(
-            plaque.position.x + lift * 0.22,
+            plaque.position.x + lift * 0.18,
             0.0145,
-            plaque.position.z + lift * 0.28,
+            plaque.position.z + lift * 0.24,
           );
           shadow.scale.set(sScale, sScale, 1);
           shadowMat.opacity =
-            THREE.MathUtils.clamp(0.42 - lift * 0.08, 0.12, 0.38) *
+            THREE.MathUtils.clamp(0.42 - lift * 0.07, 0.1, 0.38) *
             onTableFade *
             faceMat.opacity;
         }
@@ -1016,24 +1107,50 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
       }
     }
 
-    // 2. Origin Departure Filigree Seal on Top Row Felt
+    // 2. Origin Slot Golden Summoning Seal (pulses during anticipation, expands cleanly on lift-off)
     if (originRing && originRingMat) {
-      const rU = THREE.MathUtils.clamp(elapsed / 0.78, 0, 1);
-      if (rU < 1) {
-        const easeOut = 1 - Math.pow(1 - rU, 3);
-        const s = THREE.MathUtils.lerp(1.0, 3.1, easeOut);
+      if (elapsed < 0) {
+        const chargeU = delaySec > 0 ? THREE.MathUtils.clamp(rawElapsed / delaySec, 0, 1) : 1;
         originRing.visible = true;
+        const s = 1.18 + Math.sin(chargeU * Math.PI * 2) * 0.12;
         originRing.scale.set(s, s, 1);
-        originRing.rotation.z = easeOut * 0.52;
-        originRingMat.opacity = (1 - rU) * (1 - rU) * 0.88;
+        originRing.rotation.z = chargeU * 0.4;
+        originRingMat.opacity = 0.45 + chargeU * 0.45;
       } else {
-        originRing.visible = false;
+        const rU = THREE.MathUtils.clamp(elapsed / 0.82, 0, 1);
+        if (rU < 1) {
+          const easeOut = 1 - Math.pow(1 - rU, 3);
+          const s = THREE.MathUtils.lerp(1.15, 3.25, easeOut);
+          originRing.visible = true;
+          originRing.scale.set(s, s, 1);
+          originRing.rotation.z = 0.4 + easeOut * 0.56;
+          originRingMat.opacity = (1 - rU) * (1 - rU) * 0.92;
+        } else {
+          originRing.visible = false;
+        }
+      }
+    }
+
+    // 2B. Destination Seat Arrival Filigree Shockwave (blooms dead-center on recipient seat at impact!)
+    if (arrivalRing && arrivalRingMat) {
+      const aU = THREE.MathUtils.clamp((elapsed - (landEnd - 0.12)) / 0.42, 0, 1);
+      if (aU > 0 && aU < 1) {
+        const easeOut = 1 - Math.pow(1 - aU, 3);
+        arrivalRing.visible = true;
+        arrivalRing.position.copy(scratchTarget);
+        arrivalRing.quaternion.copy(camera.quaternion);
+        const s = THREE.MathUtils.lerp(0.62, 2.75, easeOut);
+        arrivalRing.scale.set(s, s, 1);
+        arrivalRing.rotateZ(easeOut * 0.72);
+        arrivalRingMat.opacity = Math.sin(aU * Math.PI) * 0.92;
+      } else {
+        arrivalRing.visible = false;
       }
     }
 
     // 3. Center-Stage Coronation Starburst & Counter-Rotating 24k Filigree Halos
     if (sunburst && sunburstMat && plaque) {
-      const visible = showcaseEnvelope > 0.01;
+      const visible = elapsed >= 0 && showcaseEnvelope > 0.01;
       sunburst.visible = visible;
       if (visible) {
         sunburst.position.set(
@@ -1041,14 +1158,14 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
           plaque.position.y - 0.14,
           plaque.position.z,
         );
-        const s = 3.2 + showcaseEnvelope * 1.15;
+        sunburst.rotation.set(-Math.PI / 2 + viewerTiltX, 0, elapsed * 0.22);
+        const s = 3.0 + showcaseEnvelope * 1.1;
         sunburst.scale.set(s, s, 1);
-        sunburst.rotation.z = elapsed * 0.22;
-        sunburstMat.opacity = showcaseEnvelope * 0.68;
+        sunburstMat.opacity = showcaseEnvelope * 0.65;
       }
     }
     if (haloA && haloAMat && plaque) {
-      const visible = showcaseEnvelope > 0.01;
+      const visible = elapsed >= 0 && showcaseEnvelope > 0.01;
       haloA.visible = visible;
       if (visible) {
         haloA.position.set(
@@ -1056,14 +1173,14 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
           plaque.position.y - 0.11,
           plaque.position.z,
         );
-        const s = 2.15 + showcaseEnvelope * 0.72;
+        haloA.rotation.set(-Math.PI / 2 + viewerTiltX, 0, elapsed * 0.32);
+        const s = 2.0 + showcaseEnvelope * 0.68;
         haloA.scale.set(s, s, 1);
-        haloA.rotation.z = elapsed * 0.32;
-        haloAMat.opacity = showcaseEnvelope * 0.76;
+        haloAMat.opacity = showcaseEnvelope * 0.74;
       }
     }
     if (haloB && haloBMat && plaque) {
-      const visible = showcaseEnvelope > 0.01;
+      const visible = elapsed >= 0 && showcaseEnvelope > 0.01;
       haloB.visible = visible;
       if (visible) {
         haloB.position.set(
@@ -1071,10 +1188,10 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
           plaque.position.y - 0.12,
           plaque.position.z,
         );
-        const s = 2.65 + showcaseEnvelope * 0.85;
+        haloB.rotation.set(-Math.PI / 2 + viewerTiltX, 0, -elapsed * 0.24);
+        const s = 2.5 + showcaseEnvelope * 0.8;
         haloB.scale.set(s, s, 1);
-        haloB.rotation.z = -elapsed * 0.24;
-        haloBMat.opacity = showcaseEnvelope * 0.48;
+        haloBMat.opacity = showcaseEnvelope * 0.46;
       }
     }
 
@@ -1082,21 +1199,21 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
     if (royalLight && plaque) {
       royalLight.position.set(
         plaque.position.x,
-        plaque.position.y - 0.55,
+        plaque.position.y - 0.5,
         plaque.position.z,
       );
       royalLight.intensity = showcaseEnvelope * 4.2;
     }
 
-    // 5. Orbiting Sunlit Gold-Leaf Embers + Royal Procession Comet Trail (1 draw call)
+    // 5. Orbiting Sunlit Gold-Leaf Embers + Directional Guiding Comet Stream into Recipient Seat
     if (particles && plaque) {
       particles.visible = true;
       for (let i = 0; i < seeds.length; i++) {
         const sd = seeds[i];
         if (!sd.isTrail) {
-          // Slow orbital gold-leaf embers blooming around the crowned plaque during showcase
-          const pStart = 0.2 + sd.delay * 2.2;
-          const pLife = 1.25 + sd.life * 0.65;
+          // Orbital gold-leaf embers blooming around the crowned plaque during showcase
+          const pStart = 0.14 + sd.delay * 2.0;
+          const pLife = 1.15 + sd.life * 0.55;
           const u = (elapsed - pStart) / pLife;
           if (u <= 0 || u >= 1) {
             scratchDummy.scale.set(0, 0, 0);
@@ -1105,36 +1222,40 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
             continue;
           }
           const orbitAng = sd.angle + u * 1.45;
-          const orbitRad = 0.88 + Math.sin(u * Math.PI) * (0.95 * sd.speedXZ);
+          const orbitRad = 0.82 + Math.sin(u * Math.PI) * (0.9 * sd.speedXZ);
           const anchorX = THREE.MathUtils.lerp(
-            pathMeta.apex[0],
+            scratchApex.x,
             plaque.position.x,
             0.35,
           );
           const anchorZ = THREE.MathUtils.lerp(
-            pathMeta.apex[2],
+            scratchApex.z,
             plaque.position.z,
             0.35,
           );
           scratchDummy.position.set(
             anchorX + Math.cos(orbitAng) * orbitRad,
-            pathMeta.apex[1] - 0.25 + u * 0.95 * sd.speedY,
+            scratchApex.y - 0.2 + u * 0.85 * sd.speedY,
             anchorZ + Math.sin(orbitAng) * orbitRad,
           );
           scratchDummy.quaternion.copy(camera.quaternion);
-          scratchDummy.rotateZ(sd.spin * elapsed);
+          scratchDummy.rotateZ(sd.spin * Math.max(0, elapsed));
           const twinkle =
             Math.sin(u * Math.PI) *
-            (0.68 + 0.32 * Math.sin(elapsed * 16 + i * 1.9));
+            (0.68 + 0.32 * Math.sin(Math.max(0, elapsed) * 16 + i * 1.9));
           const sz = sd.size * 1.18 * twinkle;
           scratchDummy.scale.set(sz, sz, sz);
           scratchDummy.updateMatrix();
           particles.setMatrixAt(i, scratchDummy.matrix);
         } else {
-          // Royal comet trail along the sweeping descent into the player's Prestige Shield
-          const spawnAt = hoverEnd + sd.trailU * (landEnd - hoverEnd) * 0.88;
+          // Guiding comet ribbon: first 8 motes launch early (0.88s) to telegraph direction toward seat,
+          // remaining 20 motes trail densely behind the flying plaque straight into recipient's HUD seat!
+          const isLeadGuide = i % 4 === 0;
+          const spawnAt = isLeadGuide
+            ? hoverEnd - 0.26 + sd.trailU * 0.52
+            : hoverEnd + sd.trailU * (landEnd - hoverEnd) * 0.94;
           const age = elapsed - spawnAt;
-          const trailLife = 0.42;
+          const trailLife = isLeadGuide ? 0.52 : 0.46;
           const u = age / trailLife;
           if (u <= 0 || u >= 1) {
             scratchDummy.scale.set(0, 0, 0);
@@ -1142,25 +1263,28 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
             particles.setMatrixAt(i, scratchDummy.matrix);
             continue;
           }
+          const pathT = isLeadGuide
+            ? THREE.MathUtils.clamp(sd.trailU * 0.65 + u * 0.45, 0, 1)
+            : sd.trailU;
           const curveT =
-            sd.trailU < 0.5
-              ? 2 * sd.trailU * sd.trailU
-              : 1 - Math.pow(-2 * sd.trailU + 2, 2) / 2;
-          evalQuadBezier(
-            pathMeta.apex,
-            pathMeta.ctrl,
-            effect.to,
+            pathT < 0.5
+              ? 2 * pathT * pathT
+              : 1 - Math.pow(-2 * pathT + 2, 2) / 2;
+          evalQuadBezierVec(
+            scratchApex,
+            scratchCtrl,
+            scratchTarget,
             curveT,
             scratchVecB,
           );
           scratchDummy.position.set(
-            scratchVecB.x + sd.trailSpreadX * 1.35 * u,
-            scratchVecB.y + 0.24 * u,
-            scratchVecB.z + sd.trailSpreadZ * 1.35 * u,
+            scratchVecB.x + sd.trailSpreadX * (isLeadGuide ? 0.45 : 1.15) * u,
+            scratchVecB.y + 0.16 * u,
+            scratchVecB.z + sd.trailSpreadZ * (isLeadGuide ? 0.45 : 1.15) * u,
           );
           scratchDummy.quaternion.copy(camera.quaternion);
           scratchDummy.rotateZ(sd.spin * age);
-          const sz = sd.size * 1.05 * Math.sin(u * Math.PI);
+          const sz = sd.size * (isLeadGuide ? 1.15 : 1.08) * Math.sin(u * Math.PI);
           scratchDummy.scale.set(sz, sz, sz);
           scratchDummy.updateMatrix();
           particles.setMatrixAt(i, scratchDummy.matrix);
@@ -1210,6 +1334,26 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
           opacity={0}
           blending={THREE.AdditiveBlending}
           depthWrite={false}
+        />
+      </mesh>
+
+      {/* Arrival filigree impact shockwave directly on the recipient's HUD seat */}
+      <mesh
+        ref={arrivalRingRef}
+        visible={false}
+        geometry={sharedRingPlaneGeo}
+        renderOrder={9}
+        raycast={() => null}
+      >
+        <meshBasicMaterial
+          ref={arrivalRingMatRef}
+          map={ringTex}
+          color="#ffeaad"
+          transparent
+          opacity={0}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+          depthTest={false}
         />
       </mesh>
 
@@ -1279,7 +1423,7 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
       />
 
       {/* Physical 3D Noble Plaque + sweeping gilded glint */}
-      <group ref={plaqueGroupRef} position={pathMeta.start} raycast={() => null}>
+      <group ref={plaqueGroupRef} position={startPos} raycast={() => null}>
         <mesh
           geometry={sharedRoundedNobleGeo}
           material={materials}
@@ -1305,7 +1449,7 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
         </mesh>
       </group>
 
-      {/* Single-draw-call instanced orbiting gold-leaf embers + procession trail */}
+      {/* Single-draw-call instanced orbiting gold-leaf embers + directional procession stream */}
       <instancedMesh
         ref={particlesRef}
         args={[sharedSparkleGeo, undefined, NOBLE_PARTICLE_COUNT]}
@@ -1340,12 +1484,21 @@ export function CelebrationEffects() {
 
   useEffect(() => {
     if (cardEffects.length === 0 && nobleEffects.length === 0) return;
-    requestRenderFrame(350);
     const scale = Math.max(0.05, vfxTimeScale);
-    const maxWait =
+    const maxNobleWait =
       nobleEffects.length > 0
-        ? Math.ceil((NOBLE_VISIT_FLIGHT_MS + 1100) / scale)
-        : Math.ceil((CARD_PURCHASE_FLIGHT_MS + 900) / scale);
+        ? Math.max(
+            ...nobleEffects.map(
+              (n) => Math.ceil((n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 1100) / scale),
+            ),
+          )
+        : 0;
+    const maxCardWait =
+      cardEffects.length > 0
+        ? Math.ceil((CARD_PURCHASE_FLIGHT_MS + 900) / scale)
+        : 0;
+    const maxWait = Math.max(maxNobleWait, maxCardWait);
+    requestRenderFrame(Math.min(maxWait, 2800));
     const timer = setTimeout(() => {
       pruneExpiredCelebrations();
     }, maxWait);

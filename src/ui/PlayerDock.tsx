@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Crown, Wifi } from 'lucide-react';
+import { Wifi } from 'lucide-react';
 import {
   DevelopmentCard,
   GEM_COLORS,
@@ -19,7 +19,11 @@ import {
 } from '../store/useGameStore';
 import { useDeviceLayout } from '../utils/device';
 import { MobilePlayerDock } from './MobileHud';
-import { useActiveDockImpacts } from './CelebrationOverlay';
+import {
+  AcquiredNoblesMiniStrip,
+  NobleSeatArrivalCallout,
+  useActiveDockImpacts,
+} from './CelebrationOverlay';
 import { GemCutIcon } from './GemBadge';
 import { formatLatencyMs, getLatencyToneClass } from './latencyFormat';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -410,16 +414,11 @@ function PrestigeMedallionCrest({
               className="absolute inset-[-3px] rounded-full border border-[#e3b954]/80 shadow-[0_0_30px_rgba(232,188,84,0.62)] hud-crest-ring-b"
             />
           )}
-          <span
-            className={`absolute -top-4 left-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1a1309]/92 border border-[#f2d892]/75 font-display text-[13px] font-extrabold text-[#fae7ad] tabular-nums shadow-[0_4px_14px_rgba(0,0,0,0.8)] whitespace-nowrap ${
-              isNobleImpact ? 'hud-floating-gain-noble' : 'hud-floating-gain'
-            }`}
-          >
-            {isNobleImpact && (
-              <Crown className="w-3 h-3 text-[#f6dc92] fill-[#f6dc92]/30" />
-            )}
-            <span>+{impact.points}</span>
-          </span>
+          {!isNobleImpact && (
+            <span className="absolute -top-4 left-1/2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1a1309]/92 border border-[#f2d892]/75 font-display text-[13px] font-extrabold text-[#fae7ad] tabular-nums shadow-[0_4px_14px_rgba(0,0,0,0.8)] whitespace-nowrap hud-floating-gain">
+              <span>+{impact.points}</span>
+            </span>
+          )}
         </div>
       )}
 
@@ -992,21 +991,48 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
     [...activeImpacts]
       .reverse()
       .find((item) => item.kind === 'noble' || item.points > 0) ?? null;
+  const latestNobleImpact =
+    [...activeImpacts].reverse().find((item) => item.kind === 'noble') ?? null;
 
   return (
     <footer className="fixed bottom-0 left-0 right-0 z-20 pointer-events-none px-2 sm:px-4 flex justify-center">
-      <div className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[960px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom">
+      <div
+        data-player-seat={player.id}
+        data-seat-edge="bottom"
+        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[960px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
+      >
         {/* Sculpted chamfered dark-ebony & hammered-brass architectural stage */}
         <StageArchitecturalFrame active={isMyTurn} />
 
+        {/* Expanding 24k coronation flash + floating arrival badge on bottom dock */}
+        {latestNobleImpact && (
+          <span
+            key={`dock-flash-${latestNobleImpact.id}`}
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-[2px] rounded-t-[16px] border border-[#f5dc92]/90 z-20 hud-noble-seat-flash"
+          />
+        )}
+        {latestNobleImpact && (
+          <NobleSeatArrivalCallout
+            impact={latestNobleImpact}
+            positionClass="-top-9 left-8"
+          />
+        )}
+
         {/* Zone 1 (Left): Protruding Royal Prestige Crest, Renaissance Portrait & Iconic Status */}
         <div className="relative z-10 flex items-center gap-2.5 sm:gap-3 h-full shrink-0">
-          <PrestigeMedallionCrest
-            points={points}
-            winningPoints={game.winningPoints}
-            active={isMyTurn}
-            impact={latestPrestigeImpact}
-          />
+          <div
+            data-player-noble-target={player.id}
+            data-seat-edge="bottom"
+            className="shrink-0"
+          >
+            <PrestigeMedallionCrest
+              points={points}
+              winningPoints={game.winningPoints}
+              active={isMyTurn}
+              impact={latestPrestigeImpact}
+            />
+          </div>
 
           <PlayerAvatar
             playerIndex={primaryPlayerIndex}
@@ -1083,13 +1109,7 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
                     aria-hidden="true"
                     className="w-px h-3 bg-[#c8a45d]/28"
                   />
-                  <span
-                    title={`已获贵族拜访 ${player.nobles.length} 位`}
-                    className="inline-flex items-center gap-1 text-[12px] font-bold text-[#e2c57a]"
-                  >
-                    <Crown className="w-3.5 h-3.5 text-[#e2c57a] fill-[#e2c57a]/20" />
-                    {player.nobles.length}
-                  </span>
+                  <AcquiredNoblesMiniStrip nobles={player.nobles} size={18} />
                 </>
               )}
 

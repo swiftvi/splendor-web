@@ -69,10 +69,19 @@ export interface NobleVisitEffect {
   noble: NobleTile;
   playerId: string;
   playerName: string;
+  /** Visual seat index relative to viewer (0 = bottom dock) */
   playerIndex: number;
+  /** Canonical player index in game.players (for exact Renaissance avatar) */
+  recipientSeatIndex: number;
+  /** True only when the local viewer themselves won this noble (never true for remote opponents) */
+  isLocalSelf: boolean;
   isHuman: boolean;
   from: [number, number, number];
   to: [number, number, number];
+  /** Stagger delay when triggered immediately after a card purchase on the same turn */
+  startDelayMs: number;
+  /** Ordered noble IDs immediately prior to departure so remaining tiles hold position during lift-off */
+  prevNobleIds: string[];
   createdAt: number;
 }
 
@@ -82,6 +91,7 @@ export interface DockImpactEvent {
   playerId: string;
   bonus?: GemColor;
   points: number;
+  nobleId?: string;
   nobleName?: string;
   triggerAt: number;
   createdAt: number;
@@ -89,8 +99,9 @@ export interface DockImpactEvent {
 
 export const CARD_PURCHASE_FLIGHT_MS = 860;
 export const CARD_PURCHASE_IMPACT_DELAY_MS = 620;
-export const NOBLE_VISIT_FLIGHT_MS = 2180;
-export const NOBLE_VISIT_IMPACT_DELAY_MS = 1860;
+export const NOBLE_VISIT_STAGGER_AFTER_CARD_MS = 420;
+export const NOBLE_VISIT_FLIGHT_MS = 2050;
+export const NOBLE_VISIT_IMPACT_DELAY_MS = 1820;
 
 export type CameraPreset = 'classic' | 'top' | 'dramatic';
 
@@ -183,6 +194,7 @@ function spawnCelebrationEffectsForEvents(
   nextState: GameState,
   events: GameEvent[],
   primarySeatIndex: number,
+  isLocalMultiHuman: boolean,
 ): {
   cardEffects: CardPurchaseEffect[];
   nobleEffects: NobleVisitEffect[];
@@ -192,6 +204,7 @@ function spawnCelebrationEffectsForEvents(
   const nobleEffects: NobleVisitEffect[] = [];
   const impacts: DockImpactEvent[] = [];
   const now = performance.now();
+  const hasCardPurchase = events.some((e) => e.type === 'CARD_PURCHASED');
 
   for (const ev of events) {
     if (ev.type === 'CARD_PURCHASED') {
@@ -245,12 +258,17 @@ function spawnCelebrationEffectsForEvents(
       );
       const player = nextState.players[pIdx];
       const isHuman = player?.type === 'human';
+      // Only treat as "your own guild" when the local viewer won AND isn't sharing one screen
+      const isLocalSelf = visualIdx === 0 && !isLocalMultiHuman;
       const prevIdx = prevState.nobles.findIndex((n) => n.id === ev.noble.id);
       const from: [number, number, number] =
         prevIdx >= 0
           ? getNobleWorldPos(prevIdx, prevState.nobles.length)
           : [0, 0.04, -3.02];
       const to = getPlayerPrestigeWorldPos(visualIdx, nextState.players.length);
+      const startDelayMs = hasCardPurchase
+        ? NOBLE_VISIT_STAGGER_AFTER_CARD_MS
+        : 0;
 
       nobleEffects.push({
         id: `noble-vfx-${++nobleVfxCounter}`,
@@ -258,9 +276,13 @@ function spawnCelebrationEffectsForEvents(
         playerId: ev.playerId,
         playerName: player?.name ?? '玩家',
         playerIndex: visualIdx,
+        recipientSeatIndex: pIdx >= 0 ? pIdx : 0,
+        isLocalSelf,
         isHuman,
         from,
         to,
+        startDelayMs,
+        prevNobleIds: prevState.nobles.map((n) => n.id),
         createdAt: now,
       });
 
@@ -269,8 +291,9 @@ function spawnCelebrationEffectsForEvents(
         kind: 'noble',
         playerId: ev.playerId,
         points: ev.noble.points,
+        nobleId: ev.noble.id,
         nobleName: ev.noble.name,
-        triggerAt: now + NOBLE_VISIT_IMPACT_DELAY_MS,
+        triggerAt: now + startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS,
         createdAt: now,
       });
     }
@@ -750,6 +773,9 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       return;
     }
 
+    const isLocalMultiHuman =
+      cur.connectionMode === 'local' &&
+      nextState.players.filter((p) => p.type === 'human').length >= 2;
     const primarySeat = selectPrimaryPlayerIndex({
       connectionMode: cur.connectionMode,
       localSeatIndex: cur.localSeatIndex,
@@ -767,6 +793,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       nextState,
       nextState.lastEvents,
       primarySeat,
+      isLocalMultiHuman,
     );
     playAudioForEvents(nextState.lastEvents);
 
@@ -851,6 +878,10 @@ export const useGameStore = create<GameStoreState>((set, get) => {
 
     if (shouldTriggerHandoff) {
       clearHandoffTimer();
+      const handoffDelayMs =
+        nobleEffects.length > 0
+          ? (nobleEffects[0]?.startDelayMs ?? 0) + NOBLE_VISIT_IMPACT_DELAY_MS + 360
+          : 520;
       handoffTimer = setTimeout(() => {
         handoffTimer = null;
         const latest = get();
@@ -863,7 +894,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         ) {
           set({ pendingHandoffPlayerIndex: nextIdx, inspected: null, stagedTokens: {} });
         }
-      }, 520);
+      }, handoffDelayMs);
     }
 
     if (toastText) {
@@ -1696,10 +1727,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           (c) => (now - c.createdAt) * scale < CARD_PURCHASE_FLIGHT_MS + 750,
         ),
         nobleVisitEffects: prev.nobleVisitEffects.filter(
-          (n) => (now - n.createdAt) * scale < NOBLE_VISIT_FLIGHT_MS + 950,
+          (n) =>
+            (now - n.createdAt) * scale <
+            n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 950,
         ),
         dockImpacts: prev.dockImpacts.filter(
-          (d) => (now - d.createdAt) * scale < NOBLE_VISIT_IMPACT_DELAY_MS + 1600,
+          (d) =>
+            (now - d.createdAt) * scale <
+            Math.max(0, d.triggerAt - d.createdAt) + 2100,
         ),
       }));
     },
@@ -1766,21 +1801,47 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
         ],
       }));
     },
-    previewNobleVisit: (nobleIndex = 1) => {
+    previewNobleVisit: (
+      nobleIndex = 1,
+      targetPlayerIndex = 0,
+      withCardPurchase = false,
+    ) => {
       const state = useGameStore.getState();
       const nobles = state.game.nobles;
-      const noble = nobles[nobleIndex] ?? nobles[0];
+      const clampedNobleIdx = Math.min(nobleIndex, Math.max(0, nobles.length - 1));
+      const noble = nobles[clampedNobleIdx] ?? nobles[0];
       if (!noble) return;
+      const pIdx = Math.max(
+        0,
+        Math.min(state.game.players.length - 1, targetPlayerIndex),
+      );
+      const p = state.game.players[pIdx];
+      if (!p) return;
+      const primarySeat = selectPrimaryPlayerIndex(state);
+      const visualIdx = toVisualSeatIndex(
+        pIdx,
+        primarySeat,
+        state.game.players.length,
+      );
       const now = performance.now();
       const scale = Math.max(0.05, state.vfxTimeScale);
-      const from = getNobleWorldPos(
-        Math.min(nobleIndex, nobles.length - 1),
-        nobles.length,
+      const from = getNobleWorldPos(clampedNobleIdx, nobles.length);
+      const to = getPlayerPrestigeWorldPos(visualIdx, state.game.players.length);
+      const startDelayMs = withCardPurchase
+        ? NOBLE_VISIT_STAGGER_AFTER_CARD_MS
+        : 0;
+      const prevNobleIds = nobles.map((n) => n.id);
+      const nextNobles = nobles.filter((n) => n.id !== noble.id);
+      const nextPlayers = state.game.players.map((pl, idx) =>
+        idx === pIdx ? { ...pl, nobles: [...pl.nobles, noble] } : pl,
       );
-      const to = getPlayerPrestigeWorldPos(0, state.game.players.length);
-      const p = state.game.players[0];
       soundEngine.playNobleVisit();
       useGameStore.setState((prev) => ({
+        game: {
+          ...prev.game,
+          nobles: nextNobles,
+          players: nextPlayers,
+        },
         nobleVisitEffects: [
           ...prev.nobleVisitEffects,
           {
@@ -1788,10 +1849,14 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
             noble,
             playerId: p.id,
             playerName: p.name,
-            playerIndex: 0,
-            isHuman: true,
+            playerIndex: visualIdx,
+            recipientSeatIndex: pIdx,
+            isLocalSelf: visualIdx === 0,
+            isHuman: p.type === 'human',
             from,
             to,
+            startDelayMs,
+            prevNobleIds,
             createdAt: now,
           },
         ],
@@ -1802,8 +1867,9 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
             kind: 'noble',
             playerId: p.id,
             points: noble.points,
+            nobleId: noble.id,
             nobleName: noble.name,
-            triggerAt: now + NOBLE_VISIT_IMPACT_DELAY_MS / scale,
+            triggerAt: now + (startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS) / scale,
             createdAt: now,
           },
         ],

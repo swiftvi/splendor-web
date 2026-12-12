@@ -107,6 +107,27 @@ export function NobleTileMesh({ noble, index, total }: NobleTileMeshProps) {
     const mesh = ref.current;
     if (!mesh) return;
     const dt = Math.min(delta, 0.05);
+
+    // During a noble's departure charge + initial lift-off, keep remaining nobles anchored
+    // in their pre-departure slots so the top row never snaps sideways on frame 0.
+    let targetPos = pos;
+    let holdingDepartureSlot = false;
+    const storeState = useGameStore.getState();
+    const activeNobleEffects = storeState.nobleVisitEffects;
+    if (activeNobleEffects.length > 0) {
+      const latest = activeNobleEffects[activeNobleEffects.length - 1];
+      const vfxElapsedMs =
+        (performance.now() - latest.createdAt) *
+        Math.max(0.05, storeState.vfxTimeScale);
+      if (vfxElapsedMs < latest.startDelayMs + 560) {
+        const prevIdx = latest.prevNobleIds.indexOf(noble.id);
+        if (prevIdx >= 0 && latest.prevNobleIds.length > 0) {
+          targetPos = getNobleWorldPos(prevIdx, latest.prevNobleIds.length);
+          holdingDepartureSlot = true;
+        }
+      }
+    }
+
     const baseLift = isEligibleChoice
       ? 0.26
       : isInspected
@@ -162,12 +183,12 @@ export function NobleTileMesh({ noble, index, total }: NobleTileMeshProps) {
       Math.max(ns, targetScale) * (NOBLE_SIZE * 0.5 * (maxSinX + maxSinZ)) +
       NOBLE_THICKNESS * 0.5;
     const minSafeY =
-      isEligibleChoice || isInspected || hovered ? cornerDrop + 0.052 : pos[1];
-    const desiredY = Math.max(pos[1] + baseLift, minSafeY);
+      isEligibleChoice || isInspected || hovered ? cornerDrop + 0.052 : targetPos[1];
+    const desiredY = Math.max(targetPos[1] + baseLift, minSafeY);
 
-    mesh.position.x = THREE.MathUtils.damp(mesh.position.x, pos[0], 10, dt);
+    mesh.position.x = THREE.MathUtils.damp(mesh.position.x, targetPos[0], 8.5, dt);
     mesh.position.y = THREE.MathUtils.damp(mesh.position.y, desiredY, 12, dt);
-    mesh.position.z = THREE.MathUtils.damp(mesh.position.z, pos[2], 10, dt);
+    mesh.position.z = THREE.MathUtils.damp(mesh.position.z, targetPos[2], 8.5, dt);
 
     const transformMoved =
       Math.abs(mesh.position.x - prevPx) +
@@ -179,12 +200,12 @@ export function NobleTileMesh({ noble, index, total }: NobleTileMeshProps) {
       0.0005;
 
     if (!transformMoved) {
-      mesh.position.set(pos[0], desiredY, pos[2]);
+      mesh.position.set(targetPos[0], desiredY, targetPos[2]);
       mesh.rotation.set(targetTiltX, 0, targetTiltZ);
       mesh.scale.set(targetScale, 1, targetScale);
     }
 
-    const liveLift = Math.max(0, mesh.position.y - pos[1]);
+    const liveLift = Math.max(0, mesh.position.y - targetPos[1]);
     const liftT = THREE.MathUtils.clamp(liveLift / 0.36, 0, 1);
 
     if (contactShadowRef.current && contactShadowMatRef.current) {
@@ -211,7 +232,7 @@ export function NobleTileMesh({ noble, index, total }: NobleTileMeshProps) {
       liftShadowMatRef.current.opacity = liftT * 0.6;
     }
 
-    if (transformMoved) {
+    if (transformMoved || holdingDepartureSlot) {
       requestRenderFrame();
     }
 

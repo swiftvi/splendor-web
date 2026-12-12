@@ -28,6 +28,11 @@ import {
 } from '../store/useGameStore';
 import { useDeviceLayout } from '../utils/device';
 import { AudioControllerButton } from './AudioController';
+import {
+  AcquiredNoblesMiniStrip,
+  NobleSeatArrivalCallout,
+  useActiveDockImpacts,
+} from './CelebrationOverlay';
 import { QualityControllerButton } from './QualityController';
 import { GemCutIcon, TABLETOP_CARD_ENAMEL, TabletopGemChip } from './GemBadge';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -146,19 +151,42 @@ function MobileOpponentCard({
   const points = getPlayerPoints(player);
   const bonuses = getPlayerBonuses(player);
   const totalTokens = getTotalTokens(player.tokens);
+  const activeImpacts = useActiveDockImpacts(player.id);
+  const latestPrestigeImpact =
+    [...activeImpacts]
+      .reverse()
+      .find((item) => item.kind === 'noble' || item.points > 0) ?? null;
+  const latestNobleImpact =
+    [...activeImpacts].reverse().find((item) => item.kind === 'noble') ?? null;
 
   if (landscape) {
     return (
       <button
         type="button"
+        data-player-seat={player.id}
+        data-player-noble-target={player.id}
+        data-seat-edge="top"
         onClick={onInspect}
         aria-label={`查看玩家 ${player.name} 详情`}
-        className={`pointer-events-auto h-[32px] px-2 rounded-full border flex items-center gap-1.5 min-w-0 max-w-[175px] cursor-pointer ${MOBILE_BTN_MOTION} ${
+        className={`pointer-events-auto relative h-[32px] px-2 rounded-full border flex items-center gap-1.5 min-w-0 max-w-[190px] cursor-pointer ${MOBILE_BTN_MOTION} ${
           isCurrent
             ? 'bg-[#2a2014]/96 border-[#e2c27a]/70 shadow-[0_0_12px_rgba(226,194,118,0.22)]'
             : 'bg-[#17130f]/94 border-[#d6b873]/25'
         }`}
       >
+        {latestNobleImpact && (
+          <span
+            key={`mob-land-flash-${latestNobleImpact.id}`}
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-[2px] rounded-full border border-[#f5dc92]/90 hud-noble-seat-flash"
+          />
+        )}
+        {latestNobleImpact && (
+          <NobleSeatArrivalCallout
+            impact={latestNobleImpact}
+            positionClass="top-full mt-1.5 left-1/2 -translate-x-1/2"
+          />
+        )}
         <PlayerAvatar
           playerIndex={playerIndex}
           name={player.name}
@@ -173,6 +201,9 @@ function MobileOpponentCard({
             <span className="text-[9.5px] text-[#b8ae9b]">
               {totalTokens}/{MAX_TOKENS}
             </span>
+            {player.nobles.length > 0 && (
+              <AcquiredNoblesMiniStrip nobles={player.nobles} size={13} />
+            )}
             <div className="flex items-center gap-[2px]">
               {GEM_COLORS.map((c) => {
                 const b = bonuses[c];
@@ -188,7 +219,12 @@ function MobileOpponentCard({
             </div>
           </div>
         </div>
-        <span className="ml-auto font-display text-[13px] font-extrabold text-[#f7e3ab] tabular-nums leading-none shrink-0">
+        <span
+          key={latestPrestigeImpact ? `ml-pt-${latestPrestigeImpact.id}` : 'ml-pt'}
+          className={`ml-auto font-display text-[13px] font-extrabold text-[#f7e3ab] tabular-nums leading-none shrink-0 ${
+            latestPrestigeImpact ? 'hud-crest-pulse' : ''
+          }`}
+        >
           {points}
           <span className="text-[9px] font-normal text-[#b5a994]">/{winningPoints}</span>
         </span>
@@ -199,6 +235,9 @@ function MobileOpponentCard({
   return (
     <button
       type="button"
+      data-player-seat={player.id}
+      data-player-noble-target={player.id}
+      data-seat-edge="top"
       onClick={onInspect}
       aria-label={`查看玩家 ${player.name} 详情`}
       className={`pointer-events-auto relative rounded-[10px] px-2 py-1.5 border flex flex-col gap-1 min-w-0 text-left cursor-pointer ${MOBILE_BTN_MOTION} ${
@@ -207,6 +246,19 @@ function MobileOpponentCard({
           : 'bg-gradient-to-b from-[#211a14]/94 to-[#14100c]/96 border-[#d6b873]/24 shadow-[0_2px_8px_rgba(0,0,0,0.4)]'
       }`}
     >
+      {latestNobleImpact && (
+        <span
+          key={`mob-port-flash-${latestNobleImpact.id}`}
+          aria-hidden="true"
+          className="pointer-events-none absolute -inset-[2px] rounded-[11px] border border-[#f5dc92]/90 hud-noble-seat-flash"
+        />
+      )}
+      {latestNobleImpact && (
+        <NobleSeatArrivalCallout
+          impact={latestNobleImpact}
+          positionClass="top-full mt-1.5 left-1/2 -translate-x-1/2"
+        />
+      )}
       {/* Top line: Avatar + Name + Prestige Score */}
       <div className="flex items-center gap-1.5 min-w-0 w-full">
         <PlayerAvatar
@@ -227,6 +279,9 @@ function MobileOpponentCard({
           </div>
           <div className="flex items-center gap-1.5 mt-[2px] text-[9.5px] text-[#a59b88] tabular-nums leading-none">
             <span>筹 {totalTokens}/{MAX_TOKENS}</span>
+            {player.nobles.length > 0 && (
+              <AcquiredNoblesMiniStrip nobles={player.nobles} size={13} />
+            )}
             {player.reserved.length > 0 && (
               <span className="text-[#d9bd78]">预 {player.reserved.length}</span>
             )}
@@ -237,7 +292,12 @@ function MobileOpponentCard({
             )}
           </div>
         </div>
-        <div className="shrink-0 flex flex-col items-end leading-none tabular-nums">
+        <div
+          key={latestPrestigeImpact ? `mp-pt-${latestPrestigeImpact.id}` : 'mp-pt'}
+          className={`shrink-0 flex flex-col items-end leading-none tabular-nums ${
+            latestPrestigeImpact ? 'hud-crest-pulse' : ''
+          }`}
+        >
           <span className="font-display text-[15px] font-extrabold text-[#fae6b2]">
             {points}
           </span>
@@ -352,7 +412,7 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
         </div>
 
         {/* Center: Compact single-row opponent pills */}
-        <div className="flex items-center justify-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+        <div className="flex items-center justify-center gap-1.5 min-w-0 flex-1 overflow-visible">
           {opponents.map(({ player, index }) => (
             <MobileOpponentCard
               key={player.id}
@@ -694,6 +754,13 @@ export function MobilePlayerDock({
   const totalTokens = getTotalTokens(player.tokens);
   const isTokenOver = totalTokens > MAX_TOKENS;
   const isTokenWarn = !isTokenOver && totalTokens >= 9;
+  const activeImpacts = useActiveDockImpacts(player.id);
+  const latestPrestigeImpact =
+    [...activeImpacts]
+      .reverse()
+      .find((item) => item.kind === 'noble' || item.points > 0) ?? null;
+  const latestNobleImpact =
+    [...activeImpacts].reverse().find((item) => item.kind === 'noble') ?? null;
 
   const renderReserveSlots = () =>
     Array.from({ length: MAX_RESERVED_CARDS }, (_, idx) => {
@@ -745,15 +812,37 @@ export function MobilePlayerDock({
         className="fixed bottom-0 left-0 right-0 z-20 pointer-events-none flex justify-center"
       >
         <div
-          className={`pointer-events-auto h-[46px] max-w-[780px] w-full rounded-[12px] px-2.5 border flex items-center justify-between gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.68)] ${
+          data-player-seat={player.id}
+          data-seat-edge="bottom"
+          className={`pointer-events-auto relative h-[46px] max-w-[780px] w-full rounded-[12px] px-2.5 border flex items-center justify-between gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.68)] ${
             isMyTurn
               ? 'bg-gradient-to-b from-[#2b2116]/97 to-[#14100c]/98 border-[#e4c378]/72'
               : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/28'
           }`}
         >
+          {latestNobleImpact && (
+            <span
+              key={`mob-dock-land-flash-${latestNobleImpact.id}`}
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-[2px] rounded-[13px] border border-[#f5dc92]/90 hud-noble-seat-flash"
+            />
+          )}
+          {latestNobleImpact && (
+            <NobleSeatArrivalCallout
+              impact={latestNobleImpact}
+              positionClass="-top-9 left-3"
+            />
+          )}
           {/* Left: Prestige + Avatar + Name + Token Cap */}
           <div className="flex items-center gap-2 shrink-0 min-w-0">
-            <div className="w-[34px] h-[34px] rounded-full border border-[#e2c27a]/65 bg-[#1b150e] flex flex-col items-center justify-center leading-none tabular-nums shrink-0">
+            <div
+              key={latestPrestigeImpact ? `mdl-pt-${latestPrestigeImpact.id}` : 'mdl-pt'}
+              data-player-noble-target={player.id}
+              data-seat-edge="bottom"
+              className={`w-[34px] h-[34px] rounded-full border border-[#e2c27a]/65 bg-[#1b150e] flex flex-col items-center justify-center leading-none tabular-nums shrink-0 ${
+                latestPrestigeImpact ? 'hud-crest-pulse' : ''
+              }`}
+            >
               <span className="font-display text-[14px] font-extrabold text-[#fff2c8]">
                 {points}
               </span>
@@ -853,22 +942,40 @@ export function MobilePlayerDock({
       <MobileQuickChipBankBar />
 
       <div
-        className={`pointer-events-auto w-full max-w-[436px] rounded-[14px] px-2.5 py-2 border flex flex-col gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.72)] ${
+        data-player-seat={player.id}
+        data-seat-edge="bottom"
+        className={`pointer-events-auto relative w-full max-w-[436px] rounded-[14px] px-2.5 py-2 border flex flex-col gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.72)] ${
           isMyTurn
             ? 'bg-gradient-to-b from-[#2b2116]/97 to-[#14100c]/98 border-[#e5c47a]/75 shadow-[0_0_20px_rgba(226,194,118,0.18)]'
             : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/30'
         }`}
       >
+        {latestNobleImpact && (
+          <span
+            key={`mob-dock-port-flash-${latestNobleImpact.id}`}
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-[2px] rounded-[15px] border border-[#f5dc92]/90 hud-noble-seat-flash"
+          />
+        )}
+        {latestNobleImpact && (
+          <NobleSeatArrivalCallout
+            impact={latestNobleImpact}
+            positionClass="-top-9 left-3"
+          />
+        )}
         {/* Row 1: Prestige Crest + Avatar + Identity + 3 Interactive Reserve Pockets */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             {/* Prestige Medallion */}
             <div
+              key={latestPrestigeImpact ? `mdp-pt-${latestPrestigeImpact.id}` : 'mdp-pt'}
+              data-player-noble-target={player.id}
+              data-seat-edge="bottom"
               className={`w-[36px] h-[36px] rounded-full border flex flex-col items-center justify-center leading-none tabular-nums shrink-0 ${
                 isMyTurn
                   ? 'border-[#f0cf7d]/80 bg-gradient-to-b from-[#3d2d16] to-[#1d150a]'
                   : 'border-[#c8a45d]/45 bg-[#19140f]'
-              }`}
+              } ${latestPrestigeImpact ? 'hud-crest-pulse' : ''}`}
             >
               <span className="font-display text-[15px] font-extrabold text-[#fff4ce]">
                 {points}
@@ -909,10 +1016,7 @@ export function MobilePlayerDock({
                   筹码 {totalTokens}/{MAX_TOKENS}
                 </span>
                 {player.nobles.length > 0 && (
-                  <span className="inline-flex items-center gap-0.5 text-[#f0d27d] font-bold">
-                    <Crown size={10.5} />
-                    {player.nobles.length}
-                  </span>
+                  <AcquiredNoblesMiniStrip nobles={player.nobles} size={15} />
                 )}
                 {connectionMode === 'remote' && myLatencyMs != null && (
                   <span

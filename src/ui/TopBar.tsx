@@ -38,7 +38,11 @@ import { useDeviceLayout } from '../utils/device';
 import { MobileTopBar } from './MobileHud';
 import { AudioControllerButton } from './AudioController';
 import { QualityControllerButton } from './QualityController';
-import { useActiveDockImpacts } from './CelebrationOverlay';
+import {
+  AcquiredNoblesMiniStrip,
+  NobleSeatArrivalCallout,
+  useActiveDockImpacts,
+} from './CelebrationOverlay';
 import { GemCutIcon, TabletopCardPlaque } from './GemBadge';
 import {
   formatLatencyMs,
@@ -311,16 +315,11 @@ function SidePrestigeCrest({
           {isNobleImpact && (
             <span className="absolute inset-[-3px] rounded-full border border-[#e3b954]/80 shadow-[0_0_24px_rgba(232,188,84,0.6)] hud-crest-ring-b" />
           )}
-          <span
-            className={`absolute -top-4 left-1/2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#1a1309]/92 border border-[#f2d892]/75 font-display text-[11.5px] font-extrabold text-[#fae7ad] tabular-nums shadow-[0_3px_10px_rgba(0,0,0,0.75)] whitespace-nowrap ${
-              isNobleImpact ? 'hud-floating-gain-noble' : 'hud-floating-gain'
-            }`}
-          >
-            {isNobleImpact && (
-              <Crown className="w-2.5 h-2.5 text-[#f6dc92] fill-[#f6dc92]/30" />
-            )}
-            <span>+{impact.points}</span>
-          </span>
+          {!isNobleImpact && (
+            <span className="absolute -top-4 left-1/2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#1a1309]/92 border border-[#f2d892]/75 font-display text-[11.5px] font-extrabold text-[#fae7ad] tabular-nums shadow-[0_3px_10px_rgba(0,0,0,0.75)] whitespace-nowrap hud-floating-gain">
+              <span>+{impact.points}</span>
+            </span>
+          )}
         </div>
       )}
 
@@ -877,6 +876,8 @@ function OpponentTopPlaque({
     [...activeImpacts]
       .reverse()
       .find((item) => item.kind === 'noble' || item.points > 0) ?? null;
+  const latestNobleImpact =
+    [...activeImpacts].reverse().find((item) => item.kind === 'noble') ?? null;
 
   const cardSize = compact ? 'w-[17px] h-[17px]' : 'w-[18px] h-[18px]';
   const chipSize = compact ? 'w-[17px] h-[17px]' : 'w-[18px] h-[18px]';
@@ -885,6 +886,8 @@ function OpponentTopPlaque({
   return (
     <div
       ref={reservePopoverRef}
+      data-player-seat={player.id}
+      data-seat-edge="top"
       role="button"
       tabIndex={0}
       aria-label={`查看 ${player.name} 详情`}
@@ -900,6 +903,21 @@ function OpponentTopPlaque({
         compact ? 'gap-1.5 px-2 py-1' : 'gap-2 px-2.5 py-1'
       } ${isCurrent ? 'hud-glass-active' : 'hud-glass'}`}
     >
+      {/* Expanding 24k coronation halo when a noble lands on this top seat */}
+      {latestNobleImpact && (
+        <span
+          key={`top-flash-${latestNobleImpact.id}`}
+          aria-hidden="true"
+          className="pointer-events-none absolute -inset-[2px] rounded-[13px] border border-[#f5dc92]/90 hud-noble-seat-flash"
+        />
+      )}
+      {latestNobleImpact && (
+        <NobleSeatArrivalCallout
+          impact={latestNobleImpact}
+          positionClass="top-full mt-2 left-1/2 -translate-x-1/2"
+        />
+      )}
+
       {/* Left: Framed Renaissance Oil Portrait + Prestige Score + Identity */}
       <div className="flex items-center gap-2 shrink-0 select-none">
         <PlayerAvatar
@@ -915,12 +933,14 @@ function OpponentTopPlaque({
               ? `top-pt-${latestPrestigeImpact.id}`
               : 'top-pt-steady'
           }
+          data-player-noble-target={player.id}
+          data-seat-edge="top"
           title={`声望 ${points} / ${winningPoints}`}
           className={`relative flex flex-col items-center justify-center min-w-[20px] ${
             latestPrestigeImpact ? 'hud-crest-pulse' : ''
           }`}
         >
-          {latestPrestigeImpact && (
+          {latestPrestigeImpact && latestPrestigeImpact.kind !== 'noble' && (
             <span
               aria-hidden="true"
               className="pointer-events-none absolute -bottom-5 left-1/2 px-1.5 py-0.5 rounded-full bg-[#1a1309]/92 border border-[#f2d892]/75 font-display text-[10.5px] font-extrabold text-[#fae7ad] tabular-nums whitespace-nowrap shadow-[0_3px_10px_rgba(0,0,0,0.8)] hud-floating-gain"
@@ -996,18 +1016,7 @@ function OpponentTopPlaque({
             </span>
 
             {player.nobles.length > 0 && (
-              <span
-                title={`已获贵族 ${player.nobles.length} 位`}
-                className="inline-flex items-center gap-0.5 text-[#e2c57a] font-semibold"
-              >
-                <Crown
-                  size={10.5}
-                  strokeWidth={1.75}
-                  absoluteStrokeWidth
-                  className="shrink-0"
-                />
-                <span>{player.nobles.length}</span>
-              </span>
+              <AcquiredNoblesMiniStrip nobles={player.nobles} size={16} />
             )}
 
             {onlineState && player.type === 'human' && (
@@ -1270,10 +1279,14 @@ function OpponentSideConsole({
     [...activeImpacts]
       .reverse()
       .find((item) => item.kind === 'noble' || item.points > 0) ?? null;
+  const latestNobleImpact =
+    [...activeImpacts].reverse().find((item) => item.kind === 'noble') ?? null;
 
   return (
     <div
       ref={reservePopoverRef}
+      data-player-seat={player.id}
+      data-seat-edge={side}
       role="button"
       tabIndex={0}
       aria-label={`查看 ${player.name} 详情`}
@@ -1292,6 +1305,25 @@ function OpponentSideConsole({
     >
       {/* Chamfered ebony-velvet & hammered antique-brass architectural console frame */}
       <SideStageArchitecturalFrame side={side} active={isCurrent} />
+
+      {/* Expanding 24k coronation halo + royal arrival pill when a noble lands on this side seat */}
+      {latestNobleImpact && (
+        <span
+          key={`side-flash-${latestNobleImpact.id}`}
+          aria-hidden="true"
+          className={`pointer-events-none absolute -inset-[2px] border border-[#f5dc92]/90 z-20 hud-noble-seat-flash ${
+            isLeft ? 'rounded-r-[16px]' : 'rounded-l-[16px]'
+          }`}
+        />
+      )}
+      {latestNobleImpact && (
+        <NobleSeatArrivalCallout
+          impact={latestNobleImpact}
+          positionClass={
+            isLeft ? 'left-full ml-2.5 top-4' : 'right-full mr-2.5 top-4'
+          }
+        />
+      )}
 
       <div className="relative z-10 flex flex-col">
         {/* Zone 1: Mirrored Portrait Medallion + Octagonal Cast-Bronze Prestige Shield */}
@@ -1363,18 +1395,7 @@ function OpponentSideConsole({
               </span>
 
               {player.nobles.length > 0 && (
-                <span
-                  title={`已获贵族 ${player.nobles.length} 位`}
-                  className="inline-flex items-center gap-0.5 text-[#e2c57a] font-bold"
-                >
-                  <Crown
-                    size={11.5}
-                    strokeWidth={1.8}
-                    absoluteStrokeWidth
-                    className="shrink-0"
-                  />
-                  <span>{player.nobles.length}</span>
-                </span>
+                <AcquiredNoblesMiniStrip nobles={player.nobles} size={17} />
               )}
 
               {onlineState && player.type === 'human' && (
@@ -1400,12 +1421,18 @@ function OpponentSideConsole({
           </div>
 
           {/* Inward corner (facing the walnut table): Octagonal Cast-Bronze Prestige Shield */}
-          <SidePrestigeCrest
-            points={points}
-            winningPoints={winningPoints}
-            active={isCurrent}
-            impact={latestPrestigeImpact}
-          />
+          <div
+            data-player-noble-target={player.id}
+            data-seat-edge={side}
+            className="shrink-0"
+          >
+            <SidePrestigeCrest
+              points={points}
+              winningPoints={winningPoints}
+              active={isCurrent}
+              impact={latestPrestigeImpact}
+            />
+          </div>
         </div>
 
         <HorizontalBrassDivider />

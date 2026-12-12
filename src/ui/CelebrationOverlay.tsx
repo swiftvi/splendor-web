@@ -4,7 +4,7 @@ import type { NobleTile } from '../game-core';
 import { getNobleArtUrl } from '../scene/textures/artCatalog';
 import {
   DockImpactEvent,
-  NOBLE_VISIT_FLIGHT_MS,
+  NOBLE_VISIT_IMPACT_DELAY_MS,
   NobleVisitEffect,
   useGameStore,
 } from '../store/useGameStore';
@@ -28,48 +28,72 @@ export function useActiveDockImpacts(playerId: string): DockImpactEvent[] {
   const dockImpacts = useGameStore((s) => s.dockImpacts);
   const vfxTimeScale = useGameStore((s) => s.vfxTimeScale);
   const [activeImpacts, setActiveImpacts] = useState<DockImpactEvent[]>([]);
-  const scheduledIdsRef = useRef<Set<string>>(new Set());
-  const timersRef = useRef<number[]>([]);
+  const scheduledRef = useRef<
+    Map<string, { triggerAt: number; fireTimer: number; clearTimer?: number }>
+  >(new Map());
 
   useEffect(() => {
-    const timers = timersRef.current;
+    const scheduled = scheduledRef.current;
     return () => {
-      for (const t of timers) window.clearTimeout(t);
-      timers.length = 0;
+      for (const entry of scheduled.values()) {
+        window.clearTimeout(entry.fireTimer);
+        if (entry.clearTimer !== undefined) window.clearTimeout(entry.clearTimer);
+      }
+      scheduled.clear();
     };
   }, []);
 
   useEffect(() => {
     const scale = Math.max(0.05, vfxTimeScale);
     const now = performance.now();
+    const scheduled = scheduledRef.current;
 
     for (const impact of dockImpacts) {
       if (impact.playerId !== playerId) continue;
-      if (scheduledIdsRef.current.has(impact.id)) continue;
-      scheduledIdsRef.current.add(impact.id);
+      if (impact.pendingReveal) continue;
+
+      const existing = scheduled.get(impact.id);
+      if (existing) {
+        // Already scheduled at the same timestamp; keep intact
+        if (Math.abs(existing.triggerAt - impact.triggerAt) < 25) continue;
+        // Clock was rebased (e.g., macOS window un-occluded): cancel old timer and reschedule cleanly
+        window.clearTimeout(existing.fireTimer);
+        if (existing.clearTimer !== undefined) {
+          window.clearTimeout(existing.clearTimer);
+        }
+        scheduled.delete(impact.id);
+      }
 
       const delayMs = Math.max(0, Math.round(impact.triggerAt - now));
       const holdMs = Math.round(
         (impact.kind === 'noble' ? 1720 : 960) / scale,
       );
 
-      const fireTimer = window.setTimeout(() => {
-        setActiveImpacts((prev) => [...prev.slice(-4), impact]);
+      const entry: { triggerAt: number; fireTimer: number; clearTimer?: number } = {
+        triggerAt: impact.triggerAt,
+        fireTimer: 0,
+      };
+      entry.fireTimer = window.setTimeout(() => {
+        setActiveImpacts((prev) => [
+          ...prev.filter((item) => item.id !== impact.id).slice(-4),
+          impact,
+        ]);
 
-        const clearTimer = window.setTimeout(() => {
+        entry.clearTimer = window.setTimeout(() => {
           setActiveImpacts((prev) => prev.filter((item) => item.id !== impact.id));
         }, holdMs);
-        timersRef.current.push(clearTimer);
       }, delayMs);
 
-      timersRef.current.push(fireTimer);
+      scheduled.set(impact.id, entry);
     }
 
-    // Prune tracked IDs once removed from store
+    // Prune tracked entries once removed from store
     const liveIds = new Set(dockImpacts.map((d) => d.id));
-    for (const id of scheduledIdsRef.current) {
+    for (const [id, entry] of scheduled.entries()) {
       if (!liveIds.has(id)) {
-        scheduledIdsRef.current.delete(id);
+        window.clearTimeout(entry.fireTimer);
+        if (entry.clearTimer !== undefined) window.clearTimeout(entry.clearTimer);
+        scheduled.delete(id);
       }
     }
   }, [dockImpacts, playerId, vfxTimeScale]);
@@ -179,15 +203,31 @@ function NobleCoronationRibbon({ effect }: { effect: NobleVisitEffect }) {
   const [seatEdge, setSeatEdge] = useState<'bottom' | 'top' | 'left' | 'right' | null>(null);
 
   useEffect(() => {
+    if (effect.pendingReveal) {
+      setStage('enter');
+      return;
+    }
+
+    const now = performance.now();
     const scale = Math.max(0.05, vfxTimeScale);
-    const showDelay = Math.round((effect.startDelayMs + 160) / scale);
-    const exitDelay = Math.round(
-      (effect.startDelayMs + NOBLE_VISIT_FLIGHT_MS - 120) / scale,
+    const elapsedRealMs = Math.max(0, now - effect.createdAt);
+    const showAtMs = Math.round((effect.startDelayMs + 40) / scale);
+    // Exit smoothly right before the 1820ms seat arrival so top-row arrival callouts are 100% unobstructed
+    const exitAtMs = Math.round(
+      (effect.startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS - 240) / scale,
     );
+    const showDelay = Math.max(0, showAtMs - elapsedRealMs);
+    const exitDelay = Math.max(showDelay + 240, exitAtMs - elapsedRealMs);
 
     const pt = getPlayerSeatScreenPoint(effect.playerId);
     setSeatEdge(pt?.edge ?? null);
 
+    if (elapsedRealMs >= exitAtMs) {
+      setStage('exit');
+      return;
+    }
+
+    setStage('enter');
     const t1 = window.setTimeout(() => {
       const livePt = getPlayerSeatScreenPoint(effect.playerId);
       if (livePt) setSeatEdge(livePt.edge);
@@ -198,7 +238,14 @@ function NobleCoronationRibbon({ effect }: { effect: NobleVisitEffect }) {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [effect.id, effect.playerId, effect.startDelayMs, vfxTimeScale]);
+  }, [
+    effect.id,
+    effect.playerId,
+    effect.startDelayMs,
+    effect.createdAt,
+    effect.pendingReveal,
+    vfxTimeScale,
+  ]);
 
   const artUrl = getNobleArtUrl(effect.noble.id);
 
@@ -429,9 +476,10 @@ export function CelebrationOverlay() {
   const playerCount = useGameStore((s) => s.game.players.length);
   const { isMobilePortrait, isMobileLandscape } = useDeviceLayout();
 
-  if (nobleEffects.length === 0) return null;
+  const visibleNobles = nobleEffects.filter((n) => !n.pendingReveal);
+  if (visibleNobles.length === 0) return null;
 
-  const latestNoble = nobleEffects[nobleEffects.length - 1];
+  const latestNoble = visibleNobles[visibleNobles.length - 1];
 
   // Keep the ribbon cleanly clear of the Top Opponent chip (2p / 4p desktop) and mobile opponent strip
   const hasDesktopTopOpponent =
@@ -446,7 +494,7 @@ export function CelebrationOverlay() {
 
   return (
     <div
-      className={`fixed ${topClass} left-1/2 -translate-x-1/2 z-40 pointer-events-none px-3 max-w-[94vw]`}
+      className={`fixed ${topClass} left-1/2 -translate-x-1/2 z-[60] pointer-events-none px-3 max-w-[94vw]`}
     >
       <NobleCoronationRibbon key={latestNoble.id} effect={latestNoble} />
     </div>

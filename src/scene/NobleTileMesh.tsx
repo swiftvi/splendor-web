@@ -116,10 +116,11 @@ export function NobleTileMesh({ noble, index, total }: NobleTileMeshProps) {
     const activeNobleEffects = storeState.nobleVisitEffects;
     if (activeNobleEffects.length > 0) {
       const latest = activeNobleEffects[activeNobleEffects.length - 1];
-      const vfxElapsedMs =
-        (performance.now() - latest.createdAt) *
-        Math.max(0.05, storeState.vfxTimeScale);
-      if (vfxElapsedMs < latest.startDelayMs + 560) {
+      const vfxElapsedMs = latest.pendingReveal
+        ? 0
+        : (performance.now() - latest.createdAt) *
+          Math.max(0.05, storeState.vfxTimeScale);
+      if (latest.pendingReveal || vfxElapsedMs < latest.startDelayMs + 560) {
         const prevIdx = latest.prevNobleIds.indexOf(noble.id);
         if (prevIdx >= 0 && latest.prevNobleIds.length > 0) {
           targetPos = getNobleWorldPos(prevIdx, latest.prevNobleIds.length);

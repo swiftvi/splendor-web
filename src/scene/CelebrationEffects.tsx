@@ -852,12 +852,29 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
     };
   }, [effect.noble]);
 
+  const firstRenderedAtRef = useRef<number | null>(null);
+  const rebasedClockRef = useRef(false);
+
   useEffect(() => {
+    glintTex.needsUpdate = true;
+    faceMat.needsUpdate = true;
     return () => {
       faceMat.dispose();
       glintTex.dispose();
     };
   }, [faceMat, glintTex]);
+
+  // Guarantee frameloop="demand" stays awake for the full noble flight (even when observer is hands-off)
+  useEffect(() => {
+    if (effect.pendingReveal) return;
+    firstRenderedAtRef.current = null;
+    rebasedClockRef.current = false;
+    const scale = Math.max(0.05, useGameStore.getState().vfxTimeScale);
+    const holdMs = Math.ceil(
+      (effect.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 650) / scale,
+    );
+    requestRenderFrame(holdMs);
+  }, [effect.id, effect.createdAt, effect.startDelayMs, effect.pendingReveal]);
 
   useEffect(() => {
     const mesh = particlesRef.current;
@@ -877,9 +894,47 @@ function NobleCoronationVfx({ effect }: { effect: NobleVisitEffect }) {
   const shadowTex = useMemo(() => getSoftRectShadowTexture('lifted'), []);
 
   useFrame(({ camera, size }) => {
-    const scaleTime = useGameStore.getState().vfxTimeScale;
-    const rawElapsed = ((performance.now() - effect.createdAt) / 1000) * scaleTime;
-    const delaySec = effect.startDelayMs / 1000;
+    const storeState = useGameStore.getState();
+    const scaleTime = storeState.vfxTimeScale;
+    const now = performance.now();
+    const isHidden = typeof document !== 'undefined' && document.hidden === true;
+
+    // If this noble arrived while the tab was hidden, hold it visibly in its original slot
+    // without advancing the flight clock until the user switches back.
+    if (effect.pendingReveal || isHidden) {
+      const plaque = plaqueGroupRef.current;
+      if (plaque) {
+        plaque.visible = true;
+        plaque.position.set(startPos[0], startPos[1], startPos[2]);
+        plaque.scale.set(1, 1, 1);
+        plaque.rotation.set(0, 0, 0);
+        faceMat.opacity = 1;
+      }
+      return;
+    }
+
+    // macOS window occlusion / first-frame stall protection: if rAF was throttled while
+    // another app covered the browser, anchor frame 0 to the first visible frame so the
+    // user sees the ENTIRE coronation instead of jumping straight to the end!
+    let effectiveCreatedAt = effect.createdAt;
+    let effectiveDelayMs = effect.startDelayMs;
+    if (firstRenderedAtRef.current === null) {
+      firstRenderedAtRef.current = now;
+      if (now - effect.createdAt > 420 && !rebasedClockRef.current) {
+        rebasedClockRef.current = true;
+        effectiveCreatedAt = now;
+        effectiveDelayMs = 0;
+        queueMicrotask(() => {
+          useGameStore.getState().rebaseNobleEffectClock(effect.id, now);
+        });
+      }
+    } else if (rebasedClockRef.current && firstRenderedAtRef.current > effect.createdAt) {
+      effectiveCreatedAt = firstRenderedAtRef.current;
+      effectiveDelayMs = 0;
+    }
+
+    const rawElapsed = ((now - effectiveCreatedAt) / 1000) * scaleTime;
+    const delaySec = effectiveDelayMs / 1000;
     const elapsed = rawElapsed - delaySec;
     const totalDur = NOBLE_VISIT_FLIGHT_MS / 1000;
 
@@ -1484,21 +1539,33 @@ export function CelebrationEffects() {
 
   useEffect(() => {
     if (cardEffects.length === 0 && nobleEffects.length === 0) return;
+    const now = performance.now();
     const scale = Math.max(0.05, vfxTimeScale);
+    const activeNobles = nobleEffects.filter((n) => !n.pendingReveal);
     const maxNobleWait =
-      nobleEffects.length > 0
+      activeNobles.length > 0
         ? Math.max(
-            ...nobleEffects.map(
-              (n) => Math.ceil((n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 1100) / scale),
-            ),
+            ...activeNobles.map((n) => {
+              const totalMs = Math.ceil(
+                (n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 1100) / scale,
+              );
+              return Math.max(120, Math.ceil(n.createdAt + totalMs - now));
+            }),
           )
         : 0;
     const maxCardWait =
       cardEffects.length > 0
-        ? Math.ceil((CARD_PURCHASE_FLIGHT_MS + 900) / scale)
+        ? Math.max(
+            ...cardEffects.map((c) => {
+              const totalMs = Math.ceil((CARD_PURCHASE_FLIGHT_MS + 900) / scale);
+              return Math.max(120, Math.ceil(c.createdAt + totalMs - now));
+            }),
+          )
         : 0;
     const maxWait = Math.max(maxNobleWait, maxCardWait);
-    requestRenderFrame(Math.min(maxWait, 2800));
+    if (maxWait <= 0) return;
+
+    requestRenderFrame(Math.min(maxWait, 4200));
     const timer = setTimeout(() => {
       pruneExpiredCelebrations();
     }, maxWait);

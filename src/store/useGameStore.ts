@@ -82,6 +82,12 @@ export interface NobleVisitEffect {
   startDelayMs: number;
   /** Ordered noble IDs immediately prior to departure so remaining tiles hold position during lift-off */
   prevNobleIds: string[];
+  /** Paired DockImpactEvent ID so clock rebasing keeps 3D flight + seat arrival 100% locked in sync */
+  impactId?: string;
+  /** True when spawned while the browser tab was hidden; waits to launch cleanly on tab return */
+  pendingReveal?: boolean;
+  /** Original wall-clock arrival time (caps stale pending reveals at 25s) */
+  queuedAt: number;
   createdAt: number;
 }
 
@@ -93,6 +99,9 @@ export interface DockImpactEvent {
   points: number;
   nobleId?: string;
   nobleName?: string;
+  /** True while waiting for a backgrounded tab to become visible before playing */
+  pendingReveal?: boolean;
+  queuedAt?: number;
   triggerAt: number;
   createdAt: number;
 }
@@ -102,6 +111,55 @@ export const CARD_PURCHASE_IMPACT_DELAY_MS = 620;
 export const NOBLE_VISIT_STAGGER_AFTER_CARD_MS = 420;
 export const NOBLE_VISIT_FLIGHT_MS = 2050;
 export const NOBLE_VISIT_IMPACT_DELAY_MS = 1820;
+const NOBLE_PENDING_REVEAL_MAX_AGE_MS = 25_000;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true;
+}
+
+function isFlyingTokenActive(
+  f: FlyingTokenEffect,
+  now: number,
+  scale: number,
+): boolean {
+  return (now - f.createdAt) * scale < 1400;
+}
+
+function isCardEffectActive(
+  c: CardPurchaseEffect,
+  now: number,
+  scale: number,
+): boolean {
+  return (now - c.createdAt) * scale < CARD_PURCHASE_FLIGHT_MS + 750;
+}
+
+function isNobleEffectActive(
+  n: NobleVisitEffect,
+  now: number,
+  scale: number,
+): boolean {
+  if (n.pendingReveal) {
+    return now - n.queuedAt < NOBLE_PENDING_REVEAL_MAX_AGE_MS;
+  }
+  return (
+    (now - n.createdAt) * scale <
+    n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 950
+  );
+}
+
+function isDockImpactActive(
+  d: DockImpactEvent,
+  now: number,
+  scale: number,
+): boolean {
+  if (d.pendingReveal) {
+    return now - (d.queuedAt ?? d.createdAt) < NOBLE_PENDING_REVEAL_MAX_AGE_MS;
+  }
+  return (
+    (now - d.createdAt) * scale <
+    Math.max(0, d.triggerAt - d.createdAt) + 2100
+  );
+}
 
 export type CameraPreset = 'classic' | 'top' | 'dramatic';
 
@@ -195,6 +253,7 @@ function spawnCelebrationEffectsForEvents(
   events: GameEvent[],
   primarySeatIndex: number,
   isLocalMultiHuman: boolean,
+  vfxTimeScale: number,
 ): {
   cardEffects: CardPurchaseEffect[];
   nobleEffects: NobleVisitEffect[];
@@ -204,6 +263,8 @@ function spawnCelebrationEffectsForEvents(
   const nobleEffects: NobleVisitEffect[] = [];
   const impacts: DockImpactEvent[] = [];
   const now = performance.now();
+  const scale = Math.max(0.05, vfxTimeScale);
+  const hiddenNow = isDocumentHidden();
   const hasCardPurchase = events.some((e) => e.type === 'CARD_PURCHASED');
 
   for (const ev of events) {
@@ -246,7 +307,7 @@ function spawnCelebrationEffectsForEvents(
         playerId: ev.playerId,
         bonus: ev.card.bonus,
         points: ev.card.points,
-        triggerAt: now + CARD_PURCHASE_IMPACT_DELAY_MS,
+        triggerAt: now + CARD_PURCHASE_IMPACT_DELAY_MS / scale,
         createdAt: now,
       });
     } else if (ev.type === 'NOBLE_VISITED') {
@@ -266,9 +327,9 @@ function spawnCelebrationEffectsForEvents(
           ? getNobleWorldPos(prevIdx, prevState.nobles.length)
           : [0, 0.04, -3.02];
       const to = getPlayerPrestigeWorldPos(visualIdx, nextState.players.length);
-      const startDelayMs = hasCardPurchase
-        ? NOBLE_VISIT_STAGGER_AFTER_CARD_MS
-        : 0;
+      const startDelayMs =
+        hasCardPurchase && !hiddenNow ? NOBLE_VISIT_STAGGER_AFTER_CARD_MS : 0;
+      const impactId = `impact-${++impactCounter}`;
 
       nobleEffects.push({
         id: `noble-vfx-${++nobleVfxCounter}`,
@@ -283,17 +344,22 @@ function spawnCelebrationEffectsForEvents(
         to,
         startDelayMs,
         prevNobleIds: prevState.nobles.map((n) => n.id),
+        impactId,
+        pendingReveal: hiddenNow,
+        queuedAt: now,
         createdAt: now,
       });
 
       impacts.push({
-        id: `impact-${++impactCounter}`,
+        id: impactId,
         kind: 'noble',
         playerId: ev.playerId,
         points: ev.noble.points,
         nobleId: ev.noble.id,
         nobleName: ev.noble.name,
-        triggerAt: now + startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS,
+        pendingReveal: hiddenNow,
+        queuedAt: now,
+        triggerAt: now + (startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS) / scale,
         createdAt: now,
       });
     }
@@ -589,6 +655,8 @@ export interface GameStoreState {
   showToast: (text: string, tone?: ToastMessage['tone']) => void;
   pruneExpiredFlyingTokens: () => void;
   pruneExpiredCelebrations: () => void;
+  resumePendingNobleVisuals: () => void;
+  rebaseNobleEffectClock: (effectId: string, visibleStartAt: number) => void;
 }
 
 export function selectIsLocalPassAndPlay(
@@ -796,6 +864,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       nextState.lastEvents,
       primarySeat,
       isLocalMultiHuman,
+      cur.vfxTimeScale,
     );
     playAudioForEvents(nextState.lastEvents);
 
@@ -861,6 +930,49 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         }
       }
 
+      const now = performance.now();
+      const scale = Math.max(0.05, prev.vfxTimeScale);
+
+      const liveFlying = prev.flyingTokens.filter((f) =>
+        isFlyingTokenActive(f, now, scale),
+      );
+      const nextFlying =
+        newEffects.length > 0
+          ? [...liveFlying.slice(-16), ...newEffects]
+          : liveFlying.length !== prev.flyingTokens.length
+            ? liveFlying
+            : prev.flyingTokens;
+
+      const liveCardEffects = prev.cardPurchaseEffects.filter((c) =>
+        isCardEffectActive(c, now, scale),
+      );
+      const nextCardEffects =
+        cardEffects.length > 0
+          ? [...liveCardEffects.slice(-4), ...cardEffects]
+          : liveCardEffects.length !== prev.cardPurchaseEffects.length
+            ? liveCardEffects
+            : prev.cardPurchaseEffects;
+
+      const liveNobleEffects = prev.nobleVisitEffects.filter((n) =>
+        isNobleEffectActive(n, now, scale),
+      );
+      const nextNobleEffects =
+        nobleEffects.length > 0
+          ? [...liveNobleEffects.slice(-2), ...nobleEffects]
+          : liveNobleEffects.length !== prev.nobleVisitEffects.length
+            ? liveNobleEffects
+            : prev.nobleVisitEffects;
+
+      const liveImpacts = prev.dockImpacts.filter((d) =>
+        isDockImpactActive(d, now, scale),
+      );
+      const nextImpacts =
+        impacts.length > 0
+          ? [...liveImpacts.slice(-8), ...impacts]
+          : liveImpacts.length !== prev.dockImpacts.length
+            ? liveImpacts
+            : prev.dockImpacts;
+
       return {
         game: nextState,
         onlineStatus:
@@ -871,10 +983,10 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         stagedTokens: {},
         discardDraft: {},
         inspected: nextInspected,
-        flyingTokens: [...prev.flyingTokens.slice(-16), ...newEffects],
-        cardPurchaseEffects: [...prev.cardPurchaseEffects.slice(-4), ...cardEffects],
-        nobleVisitEffects: [...prev.nobleVisitEffects.slice(-2), ...nobleEffects],
-        dockImpacts: [...prev.dockImpacts.slice(-8), ...impacts],
+        flyingTokens: nextFlying,
+        cardPurchaseEffects: nextCardEffects,
+        nobleVisitEffects: nextNobleEffects,
+        dockImpacts: nextImpacts,
       };
     });
 
@@ -1720,34 +1832,142 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     pruneExpiredFlyingTokens: () => {
       const now = performance.now();
       const scale = Math.max(0.05, get().vfxTimeScale);
-      set((prev) => ({
-        flyingTokens: prev.flyingTokens.filter(
-          (f) => (now - f.createdAt) * scale < 1400,
-        ),
-      }));
+      set((prev) => {
+        const next = prev.flyingTokens.filter((f) =>
+          isFlyingTokenActive(f, now, scale),
+        );
+        if (next.length === prev.flyingTokens.length) return prev;
+        return { flyingTokens: next };
+      });
     },
 
     pruneExpiredCelebrations: () => {
       const now = performance.now();
       const scale = Math.max(0.05, get().vfxTimeScale);
-      set((prev) => ({
-        cardPurchaseEffects: prev.cardPurchaseEffects.filter(
-          (c) => (now - c.createdAt) * scale < CARD_PURCHASE_FLIGHT_MS + 750,
-        ),
-        nobleVisitEffects: prev.nobleVisitEffects.filter(
-          (n) =>
-            (now - n.createdAt) * scale <
-            n.startDelayMs + NOBLE_VISIT_FLIGHT_MS + 950,
-        ),
-        dockImpacts: prev.dockImpacts.filter(
-          (d) =>
-            (now - d.createdAt) * scale <
-            Math.max(0, d.triggerAt - d.createdAt) + 2100,
-        ),
-      }));
+      set((prev) => {
+        const nextCards = prev.cardPurchaseEffects.filter((c) =>
+          isCardEffectActive(c, now, scale),
+        );
+        const nextNobles = prev.nobleVisitEffects.filter((n) =>
+          isNobleEffectActive(n, now, scale),
+        );
+        const nextImpacts = prev.dockImpacts.filter((d) =>
+          isDockImpactActive(d, now, scale),
+        );
+        if (
+          nextCards.length === prev.cardPurchaseEffects.length &&
+          nextNobles.length === prev.nobleVisitEffects.length &&
+          nextImpacts.length === prev.dockImpacts.length
+        ) {
+          return prev;
+        }
+        return {
+          cardPurchaseEffects: nextCards,
+          nobleVisitEffects: nextNobles,
+          dockImpacts: nextImpacts,
+        };
+      });
+    },
+
+    resumePendingNobleVisuals: () => {
+      if (isDocumentHidden()) return;
+      const cur = get();
+      if (
+        !cur.nobleVisitEffects.some((n) => n.pendingReveal) &&
+        !cur.dockImpacts.some((d) => d.pendingReveal)
+      ) {
+        return;
+      }
+      const now = performance.now();
+      const scale = Math.max(0.05, cur.vfxTimeScale);
+      const resumedImpactIds = new Set<string>();
+      set((prev) => {
+        const nextNobles = prev.nobleVisitEffects
+          .filter((n) => isNobleEffectActive(n, now, scale))
+          .map((n) => {
+            if (!n.pendingReveal) return n;
+            if (n.impactId) resumedImpactIds.add(n.impactId);
+            return {
+              ...n,
+              pendingReveal: false,
+              startDelayMs: 0,
+              createdAt: now,
+            };
+          });
+        const nextImpacts = prev.dockImpacts
+          .filter((d) => isDockImpactActive(d, now, scale))
+          .map((d) => {
+            if (!d.pendingReveal && !resumedImpactIds.has(d.id)) return d;
+            return {
+              ...d,
+              pendingReveal: false,
+              createdAt: now,
+              triggerAt: now + NOBLE_VISIT_IMPACT_DELAY_MS / scale,
+            };
+          });
+        return {
+          nobleVisitEffects: nextNobles,
+          dockImpacts: nextImpacts,
+        };
+      });
+    },
+
+    rebaseNobleEffectClock: (effectId, visibleStartAt) => {
+      const cur = get();
+      const target = cur.nobleVisitEffects.find((n) => n.id === effectId);
+      if (!target) return;
+      if (visibleStartAt - target.queuedAt > NOBLE_PENDING_REVEAL_MAX_AGE_MS) {
+        return;
+      }
+      const scale = Math.max(0.05, cur.vfxTimeScale);
+      set((prev) => {
+        const nextNobles = prev.nobleVisitEffects.map((n) =>
+          n.id === effectId
+            ? {
+                ...n,
+                pendingReveal: false,
+                startDelayMs: 0,
+                createdAt: visibleStartAt,
+              }
+            : n,
+        );
+        const nextImpacts = target.impactId
+          ? prev.dockImpacts.map((d) =>
+              d.id === target.impactId
+                ? {
+                    ...d,
+                    pendingReveal: false,
+                    createdAt: visibleStartAt,
+                    triggerAt: visibleStartAt + NOBLE_VISIT_IMPACT_DELAY_MS / scale,
+                  }
+                : d,
+            )
+          : prev.dockImpacts;
+        return {
+          nobleVisitEffects: nextNobles,
+          dockImpacts: nextImpacts,
+        };
+      });
     },
   };
 });
+
+// Resume any noble coronation VFX that arrived while the user was on another tab/window
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  const onForeground = () => {
+    if (!document.hidden) {
+      useGameStore.getState().resumePendingNobleVisuals();
+    }
+  };
+  document.addEventListener('visibilitychange', onForeground);
+  window.addEventListener('focus', onForeground);
+  if (import.meta.hot) {
+    import.meta.hot.dispose(() => {
+      document.removeEventListener('visibilitychange', onForeground);
+      window.removeEventListener('focus', onForeground);
+    });
+  }
+}
 
 // Auto-reconnect an existing tab session (e.g. after page refresh mid-match)
 if (typeof window !== 'undefined' && shouldAutoReconnectOnBoot && initialStoredSession) {
@@ -1844,6 +2064,7 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
         idx === pIdx ? { ...pl, nobles: [...pl.nobles, noble] } : pl,
       );
       soundEngine.playNobleVisit();
+      const previewImpactId = `impact-${++impactCounter}`;
       useGameStore.setState((prev) => ({
         game: {
           ...prev.game,
@@ -1865,18 +2086,23 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
             to,
             startDelayMs,
             prevNobleIds,
+            impactId: previewImpactId,
+            pendingReveal: false,
+            queuedAt: now,
             createdAt: now,
           },
         ],
         dockImpacts: [
           ...prev.dockImpacts,
           {
-            id: `impact-${++impactCounter}`,
+            id: previewImpactId,
             kind: 'noble',
             playerId: p.id,
             points: noble.points,
             nobleId: noble.id,
             nobleName: noble.name,
+            pendingReveal: false,
+            queuedAt: now,
             triggerAt: now + (startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS) / scale,
             createdAt: now,
           },

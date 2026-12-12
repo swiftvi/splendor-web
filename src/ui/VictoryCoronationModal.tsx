@@ -8,7 +8,10 @@ import {
   getPlayerBonuses,
   getPlayerPoints,
 } from '../game-core';
-import { useGameStore } from '../store/useGameStore';
+import {
+  NOBLE_VISIT_IMPACT_DELAY_MS,
+  useGameStore,
+} from '../store/useGameStore';
 import { AcquiredNoblesMiniStrip } from './CelebrationOverlay';
 import { GemCutIcon } from './GemBadge';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -368,6 +371,7 @@ export function VictoryCoronationModal() {
   const room = useGameStore((s) => s.room);
   const localSeatIndex = useGameStore((s) => s.localSeatIndex);
   const nobleVisitEffects = useGameStore((s) => s.nobleVisitEffects);
+  const vfxTimeScale = useGameStore((s) => s.vfxTimeScale);
   const startNewGame = useGameStore((s) => s.startNewGame);
   const rematchOnlineGame = useGameStore((s) => s.rematchOnlineGame);
   const leaveOnlineRoom = useGameStore((s) => s.leaveOnlineRoom);
@@ -376,18 +380,32 @@ export function VictoryCoronationModal() {
   const [revealed, setRevealed] = useState(false);
 
   const isGameOver = game.phase === 'GAME_OVER';
-  const hasFinalNobleVfx = nobleVisitEffects.length > 0;
+  const hasPendingNobleReveal = nobleVisitEffects.some((n) => n.pendingReveal);
 
   useEffect(() => {
     if (!isGameOver) {
       setRevealed(false);
       return;
     }
-    // Give the winning move's card/noble flight a crisp moment to breathe before raising the coronation curtain
-    const delayMs = hasFinalNobleVfx ? 1350 : 380;
+    if (revealed) return;
+    // Wait until a background-tab noble visit has resumed and landed before raising the victory curtain
+    if (hasPendingNobleReveal) {
+      return;
+    }
+    const now = performance.now();
+    const scale = Math.max(0.05, vfxTimeScale);
+    let maxNobleRemainingMs = 0;
+    for (const n of nobleVisitEffects) {
+      const finishAt =
+        n.createdAt + (n.startDelayMs + NOBLE_VISIT_IMPACT_DELAY_MS + 480) / scale;
+      const rem = finishAt - now;
+      if (rem > maxNobleRemainingMs) maxNobleRemainingMs = rem;
+    }
+    const delayMs =
+      maxNobleRemainingMs > 180 ? Math.ceil(maxNobleRemainingMs) : 380;
     const timer = window.setTimeout(() => setRevealed(true), delayMs);
     return () => window.clearTimeout(timer);
-  }, [isGameOver, hasFinalNobleVfx, game.seq]);
+  }, [isGameOver, revealed, hasPendingNobleReveal, nobleVisitEffects, vfxTimeScale, game.seq]);
 
   const ranked = useMemo(() => {
     return game.players

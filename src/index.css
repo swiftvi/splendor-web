@@ -1260,6 +1260,164 @@ html[data-gpu-tier="balanced"] .hud-wing-shadow-right-active {
   animation: hudNobleChevronFlow 1.05s ease-in-out infinite;
 }
 
+/* ============================================================================
+   Grand Victory Coronation Ceremony (1st-Place Royal Showcase)
+   ============================================================================ */
+
+@keyframes victoryBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.victory-backdrop-enter {
+  animation: victoryBackdropIn 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes victoryStageEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.victory-stage-enter {
+  animation: victoryStageEnter 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes victorySunburstSpin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.victory-sunburst-spin {
+  animation: victorySunburstSpin 28s linear infinite;
+}
+
+.victory-sunburst-counter {
+  animation: victorySunburstSpin 42s linear reverse infinite;
+}
+
+@keyframes victoryCrownDescend {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -26px) scale(0.86) rotate(-7deg);
+  }
+  58% {
+    opacity: 1;
+    transform: translate(-50%, 2px) scale(1.06) rotate(2deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1) rotate(0deg);
+  }
+}
+
+.victory-crown-drop {
+  animation: victoryCrownDescend 620ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+}
+
+@keyframes victoryPortraitAscend {
+  0% {
+    opacity: 0;
+    transform: scale(0.88) translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.victory-portrait-enter {
+  animation: victoryPortraitAscend 500ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+@keyframes victoryHaloBurst {
+  0% {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+  26% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.92);
+  }
+}
+
+.victory-halo-ring-a {
+  animation: victoryHaloBurst 1180ms cubic-bezier(0.16, 1, 0.3, 1) 420ms both;
+}
+
+.victory-halo-ring-b {
+  animation: victoryHaloBurst 1450ms cubic-bezier(0.16, 1, 0.3, 1) 580ms both;
+}
+
+@keyframes victoryRankRowEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.victory-row-enter {
+  animation: victoryRankRowEnter 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes victoryGoldSheen {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.72;
+  }
+  80% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translateX(220%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.victory-gold-sheen {
+  animation: victoryGoldSheen 1550ms cubic-bezier(0.22, 1, 0.36, 1) 460ms both;
+}
+
+@keyframes victoryChampionGlowBreath {
+  0%, 100% {
+    box-shadow:
+      0 0 26px rgba(236, 198, 108, 0.32),
+      inset 0 1px 0 rgba(255, 248, 224, 0.42);
+  }
+  50% {
+    box-shadow:
+      0 0 42px rgba(246, 212, 122, 0.54),
+      inset 0 1px 0 rgba(255, 250, 234, 0.62);
+  }
+}
+
+.victory-champion-ring {
+  animation: victoryChampionGlowBreath 3.2s ease-in-out infinite;
+}
+
 @keyframes hudPopoverEnter {
   from {
     opacity: 0;

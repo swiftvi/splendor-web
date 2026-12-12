@@ -1883,6 +1883,54 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
         ],
       }));
     },
+    previewVictory: (winnerIndex = 0) => {
+      const state = useGameStore.getState();
+      const baseGame = state.game;
+      const winIdx = Math.max(0, Math.min(baseGame.players.length - 1, winnerIndex));
+      const sampleCards = [
+        ...(baseGame.board[3].filter(Boolean) as DevelopmentCard[]),
+        ...(baseGame.board[2].filter(Boolean) as DevelopmentCard[]),
+        ...(baseGame.board[1].filter(Boolean) as DevelopmentCard[]),
+      ];
+      const nextPlayers = baseGame.players.map((pl, idx) => {
+        if (idx === winIdx) {
+          return {
+            ...pl,
+            cards: [
+              ...sampleCards.slice(0, 7),
+              {
+                id: 'preview-win-card',
+                tier: 3 as CardTier,
+                bonus: 'blue' as GemColor,
+                points: 5,
+                cost: { white: 0, blue: 0, green: 0, red: 0, black: 0 },
+                artVariant: 0,
+              },
+            ],
+            nobles: baseGame.nobles.slice(0, 2),
+          };
+        }
+        return {
+          ...pl,
+          cards: sampleCards.slice(idx * 2, idx * 2 + 4),
+          nobles: idx === (winIdx + 1) % baseGame.players.length ? baseGame.nobles.slice(2, 3) : [],
+        };
+      });
+      const winnerId = nextPlayers[winIdx].id;
+      soundEngine.playVictory();
+      useGameStore.setState({
+        game: {
+          ...baseGame,
+          phase: 'GAME_OVER',
+          round: 14,
+          finalRound: true,
+          players: nextPlayers,
+          winnerIds: [winnerId],
+        },
+        nobleVisitEffects: [],
+        cardPurchaseEffects: [],
+      });
+    },
   };
 
   (window as unknown as Record<string, unknown>).__SPLENDOR_VFX__ = vfxHarness;

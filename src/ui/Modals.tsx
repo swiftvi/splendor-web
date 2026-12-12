@@ -13,8 +13,6 @@ import {
   MicOff,
   Minus,
   Plus,
-  RotateCcw,
-  Trophy,
   User,
   Users,
   Wifi,
@@ -47,6 +45,7 @@ import {
   getLatencyToneClass,
 } from './latencyFormat';
 import { PlayerAvatar } from './PlayerAvatar';
+import { VictoryCoronationModal } from './VictoryCoronationModal';
 
 const AI_NAMES = ['美第奇商匠', '威尼斯珠宝商', '安特卫普行家', '佛罗伦萨大师'];
 const HUMAN_DEFAULT_NAMES = ['玩家一', '玩家二', '玩家三', '玩家四'];
@@ -1285,154 +1284,7 @@ export function RulesModal() {
 }
 
 export function VictoryModal() {
-  const game = useGameStore((s) => s.game);
-  const connectionMode = useGameStore((s) => s.connectionMode);
-  const room = useGameStore((s) => s.room);
-  const localSeatIndex = useGameStore((s) => s.localSeatIndex);
-  const startNewGame = useGameStore((s) => s.startNewGame);
-  const rematchOnlineGame = useGameStore((s) => s.rematchOnlineGame);
-  const leaveOnlineRoom = useGameStore((s) => s.leaveOnlineRoom);
-  const setShowSetupModal = useGameStore((s) => s.setShowSetupModal);
-
-  if (game.phase !== 'GAME_OVER') return null;
-
-  const isRemote = connectionMode === 'remote' && room !== null;
-  const isRemoteHost = isRemote && localSeatIndex === room.hostSeatIndex;
-
-  const ranked = [...game.players].sort((a, b) => {
-    const ptsDiff = getPlayerPoints(b) - getPlayerPoints(a);
-    if (ptsDiff !== 0) return ptsDiff;
-    return a.cards.length - b.cards.length;
-  });
-
-  const winnerNames = game.players
-    .filter((p) => game.winnerIds.includes(p.id))
-    .map((p) => p.name)
-    .join('、');
-
-  return (
-    <GuildCharter title="璀璨加冕">
-      <div className="flex items-center gap-3 pb-4 border-b border-[#e6d5b2]/[0.12]">
-        <div className="w-11 h-11 rounded-[10px] bg-[#e2c57a]/10 border border-[#d6b873]/30 flex items-center justify-center shrink-0">
-          <Trophy
-            size={20}
-            strokeWidth={1.65}
-            absoluteStrokeWidth
-            className="text-[#e2c57a]"
-          />
-        </div>
-        <div>
-          <div className="font-display text-[16px] font-bold text-[#e8d094]">
-            {winnerNames} 赢得本局胜利
-          </div>
-          <div className="text-[12px] text-[#bdb29c] mt-0.5 tabular-nums">
-            历经 {game.round} 轮商战结算
-          </div>
-        </div>
-      </div>
-
-      <div className="divide-y divide-[#e6d5b2]/[0.10] my-4">
-        {ranked.map((p, idx) => {
-          const isWinner = game.winnerIds.includes(p.id);
-          const pts = getPlayerPoints(p);
-          return (
-            <div
-              key={p.id}
-              className="flex items-center justify-between py-3"
-            >
-              <div className="flex items-center gap-3">
-                <span className="font-display text-[13px] font-bold text-[#8d8372] w-5 tabular-nums">
-                  {idx + 1}
-                </span>
-                <div>
-                  <div className="text-[14px] font-semibold text-[#f2ead9] flex items-center gap-1.5">
-                    {p.name}
-                    {isWinner && (
-                      <Crown
-                        size={14}
-                        strokeWidth={1.75}
-                        absoluteStrokeWidth
-                        className="text-[#e2c57a]"
-                      />
-                    )}
-                  </div>
-                  <div className="text-[12px] text-[#8d8372] tabular-nums">
-                    发展卡 {p.cards.length} 张 / 贵族 {p.nobles.length} 位
-                  </div>
-                </div>
-              </div>
-              <span className="font-display text-[22px] font-bold text-[#e8d094] tabular-nums">
-                {pts}
-              </span>
-            </div>
-          );
-        })}
-      </div>
-
-      <div className="flex gap-2.5 pt-2">
-        {isRemote ? (
-          <>
-            {isRemoteHost ? (
-              <button
-                type="button"
-                onClick={rematchOnlineGame}
-                style={{
-                  boxShadow:
-                    'inset 0 1px 0 rgba(255, 250, 232, 0.5), 0 6px 18px rgba(0, 0, 0, 0.45)',
-                }}
-                className={`flex-1 py-2.5 rounded-[10px] bg-[#e2c57a] hover:bg-[#ecd496] border border-[#f2e2b6]/65 text-[#171209] text-[13px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${MODAL_BUTTON_MOTION}`}
-              >
-                <RotateCcw size={15} strokeWidth={1.8} absoluteStrokeWidth />
-                <span>房主再来一局</span>
-              </button>
-            ) : (
-              <div className="flex-1 py-2.5 px-3 rounded-[10px] bg-white/[0.04] border border-[#e6d5b2]/[0.12] text-center text-[12.5px] text-[#d6cbb7]">
-                等待房主开启下一局
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={leaveOnlineRoom}
-              className={`px-4 py-2.5 rounded-[10px] bg-white/[0.05] border border-[#e6d5b2]/[0.14] hover:bg-white/[0.10] hover:border-[#d47482]/45 text-[#e8dfd0] hover:text-[#f4c6cd] text-[13px] font-medium cursor-pointer ${MODAL_BUTTON_MOTION}`}
-            >
-              退出房间
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() =>
-                startNewGame(
-                  game.players.map((p) => ({
-                    id: p.id,
-                    name: p.name,
-                    type: p.type,
-                  })),
-                  { winningPoints: game.winningPoints },
-                )
-              }
-              style={{
-                boxShadow:
-                  'inset 0 1px 0 rgba(255, 250, 232, 0.5), 0 6px 18px rgba(0, 0, 0, 0.45)',
-              }}
-              className={`flex-1 py-2.5 rounded-[10px] bg-[#e2c57a] hover:bg-[#ecd496] border border-[#f2e2b6]/65 text-[#171209] text-[13px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${MODAL_BUTTON_MOTION}`}
-            >
-              <RotateCcw size={15} strokeWidth={1.8} absoluteStrokeWidth />
-              <span>再来一局</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowSetupModal(true, 'local')}
-              className={`px-4 py-2.5 rounded-[10px] bg-white/[0.05] border border-[#e6d5b2]/[0.14] hover:bg-white/[0.10] hover:border-[#d6b873]/45 text-[#e8dfd0] hover:text-[#faf4e8] text-[13px] font-medium cursor-pointer ${MODAL_BUTTON_MOTION}`}
-            >
-              调整席位
-            </button>
-          </>
-        )}
-      </div>
-    </GuildCharter>
-  );
+  return <VictoryCoronationModal />;
 }
 
 export function ToastBanner() {

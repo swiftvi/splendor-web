@@ -1178,15 +1178,22 @@ class SoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
 
-    // Warm ceremonial oak-table double tap accent
+    // 1. Ceremonial oak-table double accent announcing the coronation
     this.playWoodFormantImpulse(ctx, now, [240, 430], 0.145, 0.052);
     this.playWoodFormantImpulse(ctx, now + 0.14, [295, 540], 0.138, 0.056);
 
-    // Rich rolled bass-to-treble Renaissance harp/lute chord (G3 -> G5)
+    // 2. Rich rolled bass-to-treble Renaissance harp/lute chord (G3 -> G5)
     const chord = [196.0, 246.94, 293.66, 392.0, 493.88, 587.33, 783.99];
     chord.forEach((freq, i) => {
-      const start = now + 0.04 + i * 0.085;
-      this.playPluckedLuteNote(ctx, freq, start, 1.05 + i * 0.07, 0.155);
+      const start = now + 0.04 + i * 0.082;
+      this.playPluckedLuteNote(ctx, freq, start, 1.15 + i * 0.08, 0.16);
+    });
+
+    // 3. Crown-landing sunlit upper-octave shimmer arpeggio (~0.66s)
+    const crownBloom = [587.33, 783.99, 987.77, 1174.66, 1567.98];
+    crownBloom.forEach((freq, i) => {
+      const start = now + 0.66 + i * 0.068;
+      this.playPluckedLuteNote(ctx, freq, start, 1.35 + i * 0.09, 0.115);
     });
   }
 

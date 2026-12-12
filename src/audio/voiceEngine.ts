@@ -2,11 +2,11 @@ import type { SeatVoiceState } from '../transport/multiplayerProtocol';
 import { bgmPlayer } from './bgmPlayer';
 import {
   VOICE_FRAME_SAMPLES,
-  VOICE_SAMPLE_RATE,
   computeFrameRms,
   decodeVoiceFrame,
   downsampleTo16k,
   encodeVoiceFrame,
+  upsampleFrom16k,
 } from './voiceCodec';
 
 export interface PeerAudioPref {
@@ -20,6 +20,7 @@ export interface VoiceEngineSnapshot {
   joined: boolean;
   selfMuted: boolean;
   listenOnly: boolean;
+  audioSuspended: boolean;
   error: string | null;
   speakingIds: Record<string, boolean>;
   connectedPeerIds: Record<string, boolean>;
@@ -30,6 +31,7 @@ export interface VoiceEngineSnapshot {
 interface RemotePeerPlayback {
   playerId: string;
   gainNode: GainNode;
+  upsampleState: { lastSample: number };
   nextPlayTime: number;
   lastPacketAt: number;
   lastVoiceAt: number;
@@ -44,41 +46,46 @@ type SnapshotListener = (snapshot: VoiceEngineSnapshot) => void;
 const AUDIO_SINK_ID = 'splendor-voice-relay-audio-sink';
 const SAME_HOST_CHANNEL = 'splendor-voice-same-host-v2';
 
-// Speech VAD & bandwidth-saving DTX thresholds
-const MIC_VAD_OPEN_RMS = 0.011;
-const MIC_VAD_HOLD_MS = 380;
-const REMOTE_SPEAKING_RMS = 0.015;
-const REMOTE_SPEAKING_HOLD_MS = 340;
+// Speech VAD & bandwidth-saving DTX thresholds (tuned for soft mobile & MacBook mics)
+const MIC_VAD_OPEN_RMS = 0.004;
+const MIC_VAD_HOLD_MS = 480;
+const REMOTE_SPEAKING_RMS = 0.006;
+const REMOTE_SPEAKING_HOLD_MS = 380;
 
 // Adaptive per-peer jitter buffer timing (smooth playback + low latency + anti-drift)
-const JITTER_TARGET_SEC = 0.06; // 60 ms playout cushion
-const JITTER_MAX_DRIFT_SEC = 0.24; // snap back if TCP stall queued >240ms
-const BURST_FADE_SAMPLES = 48; // 3 ms cosine fade-in on new speech burst (zero pop)
+const JITTER_TARGET_SEC = 0.065; // 65 ms playout cushion
+const JITTER_MAX_DRIFT_SEC = 0.25; // snap back if TCP stall queued >250ms
+const BURST_FADE_SEC = 0.003; // 3 ms cosine fade-in on new speech burst (zero pop)
 
 // Acoustic feedback circuit breaker (sustained near-clipping on both local mic & remote speaker)
 const HOWLING_RMS_THRESHOLD = 0.34;
 const HOWLING_TRIP_TICKS = 4; // ~480 ms sustained dual-end saturation
 
-const CAPTURE_WORKLET_CODE = `
+// Fallback inline worklet source (only used if static `/voice-capture-worklet.js` cannot load)
+const FALLBACK_WORKLET_CODE = `
 class SplendorMicCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._buf = new Float32Array(1024);
     this._len = 0;
   }
-  process(inputs) {
+  process(inputs, outputs) {
     const input = inputs[0];
-    if (!input || !input[0]) return true;
-    const ch = input[0];
-    for (let i = 0; i < ch.length; i++) {
-      this._buf[this._len++] = ch[i];
-      if (this._len >= this._buf.length) {
-        const out = this._buf;
-        this.port.postMessage(out, [out.buffer]);
-        this._buf = new Float32Array(1024);
-        this._len = 0;
+    if (input && input.length > 0 && input[0]) {
+      const ch0 = input[0];
+      const ch1 = input.length > 1 ? input[1] : null;
+      for (let i = 0; i < ch0.length; i++) {
+        this._buf[this._len++] = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+        if (this._len >= this._buf.length) {
+          const out = this._buf;
+          this.port.postMessage(out.buffer, [out.buffer]);
+          this._buf = new Float32Array(1024);
+          this._len = 0;
+        }
       }
     }
+    const output = outputs[0];
+    if (output && output[0]) output[0].fill(0);
     return true;
   }
 }
@@ -88,6 +95,30 @@ registerProcessor('splendor-mic-capture', SplendorMicCaptureProcessor);
 function clampVolume(v: number): number {
   if (!Number.isFinite(v)) return 0.85;
   return Math.max(0, Math.min(1, v));
+}
+
+/**
+ * Only Desktop Chromium (Chrome / Edge / Brave / Opera on desktop OS) benefits from
+ * routing Web Audio through `MediaStreamAudioDestinationNode -> <audio>` for hardware AEC3.
+ *
+ * On Safari (macOS/iOS WebKit), Firefox, and ALL Android / mobile browsers, routing
+ * `MediaStreamAudioDestinationNode` into `<audio>` frequently resolves `play()` yet
+ * outputs 100% SILENCE; direct `AudioContext.destination` is native, reliable, and uses
+ * the OS communication audio session's built-in hardware AEC directly!
+ */
+function shouldUseDesktopChromiumAecSink(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isMobileOrTablet =
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|MicroMessenger|QQBrowser|UCBrowser|Quark|MiuiBrowser|HuaweiBrowser|SamsungBrowser|wv\)/i.test(
+      ua,
+    ) ||
+    (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1);
+  if (isMobileOrTablet) return false;
+
+  const isChromium = /Chrome\/|Chromium\/|Edg\//i.test(ua);
+  const isFirefox = /Firefox\//i.test(ua);
+  return isChromium && !isFirefox;
 }
 
 function getOrCreateAudioSink(): HTMLElement | null {
@@ -108,20 +139,39 @@ function getOrCreateAudioSink(): HTMLElement | null {
 }
 
 /**
+ * Configures Safari 17+ Web AudioSession API when available so iOS/macOS routes
+ * full-duplex voice cleanly even if the physical iPhone mute switch is on.
+ */
+function configureBrowserAudioSession(mode: 'play-and-record' | 'auto'): void {
+  if (typeof navigator === 'undefined') return;
+  try {
+    const audioSession = (
+      navigator as unknown as { audioSession?: { type?: string } }
+    ).audioSession;
+    if (audioSession && 'type' in audioSession) {
+      audioSession.type = mode;
+    }
+  } catch {
+    // Ignore unsupported audioSession values
+  }
+}
+
+/**
  * 100% Server-Relayed WebSocket Binary Voice Engine.
  *
- * Replaces WebRTC P2P completely so voice works with 100% reliability behind ANY
- * symmetric NAT, CG-NAT, carrier mobile network, or corporate firewall:
- * - Zero RTCPeerConnection, zero STUN/ICE/SDP, zero UDP hole-punching failures.
- * - Captures mono speech off-main-thread via AudioWorklet (with ScriptProcessor fallback)
- *   using native hardware echoCancellation / noiseSuppression / autoGainControl.
- * - Compresses 16 kHz mono voice with self-contained 40 ms IMA-ADPCM binary frames
- *   (~8.2 KB/s while speaking, 0 B/s when silent/muted via DTX noise gate).
- * - Routes per-peer GainNodes through a soft compressor into a MediaStreamAudioDestination
- *   mounted on a hidden <audio> element so Chromium/Safari hardware AEC3 receives the
- *   exact remote speaker reference stream (eliminating room echo & howling).
- * - Preserves per-player volume (0-100%), individual mute, same-device loopback guard,
- *   acoustic howling circuit breaker, and instant server-relay speaking indicators.
+ * Cross-browser hardened for Desktop Chrome, macOS/iOS Safari (WebKit), Firefox,
+ * and Android mobile browsers:
+ * - Zero RTCPeerConnection, zero STUN/ICE/SDP, zero P2P NAT failures.
+ * - Unlocks AudioContext synchronously inside the click gesture, re-resumes immediately
+ *   after `getUserMedia()` switches OS audio route, and monitors `statechange` /
+ *   `interrupted` / `visibilitychange` + pointer gestures so Safari & Android never freeze.
+ * - Uses direct `ctx.destination` on Safari & Android (fixing WebKit/Android silent
+ *   `<audio srcObject=MediaStreamDestination>` bug) while preserving Desktop Chromium AEC3.
+ * - Loads same-origin `/voice-capture-worklet.js` with realm-safe `ArrayBuffer` transfers,
+ *   `-120 dB` keep-alive sink (preventing WebKit/Android dead-graph culling), and an
+ *   automatic 1.2s live watchdog fallback to `ScriptProcessorNode`.
+ * - Resamples decoded 16 kHz IMA-ADPCM frames to the AudioContext's native hardware
+ *   `sampleRate` before `createBuffer`, eliminating non-native rate errors & clicks.
  */
 class ServerRelayedVoiceEngine {
   private roomCode: string | null = null;
@@ -132,6 +182,7 @@ class ServerRelayedVoiceEngine {
   private joined = false;
   private selfMuted = false;
   private listenOnly = false;
+  private audioSuspended = false;
   private error: string | null = null;
   private joining = false;
 
@@ -145,8 +196,10 @@ class ServerRelayedVoiceEngine {
   private micSourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
-  private silentSinkGain: GainNode | null = null;
+  private keepAliveGain: GainNode | null = null;
   private workletLoadedCtx = new WeakSet<AudioContext>();
+  private captureWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private capturedChunkCount = 0;
 
   // Capture DSP & DTX state
   private downsampleFilter = { lpY: 0, phase: 0, prevSample: 0 };
@@ -168,7 +221,30 @@ class ServerRelayedVoiceEngine {
 
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
+  private gestureResumeBound = false;
   private listeners = new Set<SnapshotListener>();
+
+  private readonly onUserGestureResume = () => {
+    if (!this.joined || !this.audioCtx) return;
+    if (this.audioCtx.state !== 'running') {
+      void this.ensureAudioRunning();
+    } else if (this.outputAudioEl?.paused) {
+      void this.outputAudioEl.play().catch(() => {
+        this.switchToDirectSpeakerFallback();
+      });
+    }
+  };
+
+  private readonly onVisibilityChange = () => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      this.joined &&
+      this.audioCtx
+    ) {
+      void this.ensureAudioRunning();
+    }
+  };
 
   subscribe(listener: SnapshotListener): () => void {
     this.listeners.add(listener);
@@ -197,6 +273,7 @@ class ServerRelayedVoiceEngine {
       joined: this.joined,
       selfMuted: this.selfMuted,
       listenOnly: this.listenOnly,
+      audioSuspended: this.audioSuspended,
       error: this.error,
       speakingIds: { ...this.speakingIds },
       connectedPeerIds,
@@ -250,6 +327,12 @@ class ServerRelayedVoiceEngine {
     if (autoChanged) {
       this.emit();
     }
+  }
+
+  /** Manually revives an OS-interrupted AudioContext (e.g. after an iOS phone call / app switch) */
+  async resumeAudio(): Promise<void> {
+    if (!this.joined || !this.audioCtx) return;
+    await this.ensureAudioRunning();
   }
 
   configureSession(
@@ -323,16 +406,19 @@ class ServerRelayedVoiceEngine {
     this.joining = true;
     this.error = null;
     this.listenOnly = false;
+    this.audioSuspended = false;
     this.autoMutedPeers.clear();
     this.userUnmutedOverrides.clear();
     this.sameDevicePeerIds.clear();
     this.pcmQueueLen = 0;
     this.downsampleFilter = { lpY: 0, phase: 0, prevSample: 0 };
     this.wasTransmitting = false;
+    this.capturedChunkCount = 0;
 
     try {
-      // 1. Initialize & unlock Web Audio playback pipeline inside user click gesture
-      await this.initPlaybackGraph();
+      // 1. Configure Safari 17+ audioSession & create/unlock AudioContext SYNCHRONOUSLY inside click gesture!
+      configureBrowserAudioSession('play-and-record');
+      this.initAudioContextSync();
 
       // 2. Request local microphone (gracefully fall back to listen-only if unavailable/denied)
       const micReady = await this.initMicrophoneCapture();
@@ -344,7 +430,13 @@ class ServerRelayedVoiceEngine {
         this.selfMuted = false;
       }
 
+      // 3. CRITICAL for Safari & Android: re-resume AudioContext AFTER getUserMedia()
+      // because OS permission dialogs & PlayAndRecord route switches suspend/interrupt AudioContext!
+      await this.finalizePlaybackOutput();
+      await this.ensureAudioRunning();
+
       this.joined = true;
+      this.bindResumeListeners();
       bgmPlayer.setVoiceDucking(true);
       this.startSameDeviceChannel();
       this.startMonitorLoop();
@@ -361,6 +453,7 @@ class ServerRelayedVoiceEngine {
     } catch (err) {
       this.cleanupAllAudio();
       this.joined = false;
+      this.audioSuspended = false;
       this.error =
         err instanceof Error ? err.message : '语音初始化失败，请重试';
       this.emit();
@@ -375,19 +468,23 @@ class ServerRelayedVoiceEngine {
     this.joining = false;
     this.selfMuted = false;
     this.listenOnly = false;
+    this.audioSuspended = false;
     this.error = null;
     this.speakingIds = {};
     this.lastLocalVoiceAt = 0;
     this.lastLocalRms = 0;
     this.wasTransmitting = false;
     this.pcmQueueLen = 0;
+    this.capturedChunkCount = 0;
     this.autoMutedPeers.clear();
     this.userUnmutedOverrides.clear();
     this.sameDevicePeerIds.clear();
 
+    this.unbindResumeListeners();
     this.stopMonitorLoop();
     this.stopSameDeviceChannel();
     this.cleanupAllAudio();
+    configureBrowserAudioSession('auto');
     bgmPlayer.setVoiceDucking(false);
 
     if (wasJoined && this.sendVoiceState) {
@@ -399,10 +496,13 @@ class ServerRelayedVoiceEngine {
   async toggleSelfMute(): Promise<void> {
     if (!this.joined) return;
 
+    await this.ensureAudioRunning();
+
     if (this.listenOnly) {
       // Retry acquiring microphone if previously in listen-only mode
       this.error = null;
       const micReady = await this.initMicrophoneCapture();
+      await this.ensureAudioRunning();
       if (!micReady) {
         this.emit();
         return;
@@ -455,19 +555,32 @@ class ServerRelayedVoiceEngine {
       }
     }
 
-    // Skip decoding/scheduling work if locally muted or auto-muted
+    // Skip scheduling work if locally muted or auto-muted
     if (this.isPeerEffectivelyMuted(fromPlayerId)) {
       return;
     }
 
     const ctx = this.audioCtx;
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+    if (ctx.state !== 'running') {
+      if (!this.audioSuspended) {
+        this.audioSuspended = true;
+        this.emit();
+      }
+      void this.ensureAudioRunning();
       return;
     }
 
-    // Schedule decoded 16 kHz mono frame into this peer's adaptive jitter buffer
-    const audioBuf = ctx.createBuffer(1, samples.length, VOICE_SAMPLE_RATE);
+    // Resample 16 kHz decoded speech up to the AudioContext's exact native hardware sampleRate
+    // so createBuffer() NEVER throws NotSupportedError or clicks on Safari & Android browsers!
+    const nativeRate = Math.max(8000, Math.round(ctx.sampleRate || 48000));
+    const nativeSamples = upsampleFrom16k(
+      samples,
+      nativeRate,
+      peer.upsampleState,
+    );
+    if (nativeSamples.length === 0) return;
+
+    const audioBuf = ctx.createBuffer(1, nativeSamples.length, nativeRate);
     const channelData = audioBuf.getChannelData(0);
 
     const nowSec = ctx.currentTime;
@@ -475,17 +588,20 @@ class ServerRelayedVoiceEngine {
 
     if (isFreshBurst) {
       // Smooth 3ms cosine fade-in on start of a new speech burst -> zero click/pop
-      const fadeLen = Math.min(BURST_FADE_SAMPLES, samples.length);
+      const fadeLen = Math.min(
+        Math.max(16, Math.round(nativeRate * BURST_FADE_SEC)),
+        nativeSamples.length,
+      );
       for (let i = 0; i < fadeLen; i++) {
         const gain = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeLen);
-        channelData[i] = samples[i] * gain;
+        channelData[i] = nativeSamples[i] * gain;
       }
-      for (let i = fadeLen; i < samples.length; i++) {
-        channelData[i] = samples[i];
+      for (let i = fadeLen; i < nativeSamples.length; i++) {
+        channelData[i] = nativeSamples[i];
       }
       peer.nextPlayTime = nowSec + JITTER_TARGET_SEC;
     } else {
-      channelData.set(samples);
+      channelData.set(nativeSamples);
       // Guard against runaway TCP queue latency after brief network pauses
       if (peer.nextPlayTime > nowSec + JITTER_MAX_DRIFT_SEC) {
         peer.nextPlayTime = nowSec + JITTER_TARGET_SEC + 0.02;
@@ -516,6 +632,7 @@ class ServerRelayedVoiceEngine {
     const entry: RemotePeerPlayback = {
       playerId,
       gainNode,
+      upsampleState: { lastSample: 0 },
       nextPlayTime: 0,
       lastPacketAt: 0,
       lastVoiceAt: 0,
@@ -542,19 +659,25 @@ class ServerRelayedVoiceEngine {
 
     const muted = this.isPeerEffectivelyMuted(playerId);
     const pref = this.getPeerPref(playerId);
-    // Gentle perceptual loudness curve up to 1.25x so quiet microphones are still easy to hear
-    const targetGain = muted ? 0 : Math.pow(pref.volume, 1.15) * 1.25;
+    // Gentle perceptual loudness curve up to 1.35x so quiet mobile/laptop mics are easy to hear
+    const targetGain = muted ? 0 : Math.pow(pref.volume, 1.12) * 1.35;
     const now = this.audioCtx.currentTime;
-    peer.gainNode.gain.cancelScheduledValues(now);
-    peer.gainNode.gain.setTargetAtTime(targetGain, now, 0.015);
+    try {
+      peer.gainNode.gain.cancelScheduledValues(now);
+      peer.gainNode.gain.setTargetAtTime(targetGain, now, 0.015);
+    } catch {
+      peer.gainNode.gain.value = targetGain;
+    }
   }
 
-  private async initPlaybackGraph(): Promise<void> {
+  /**
+   * Synchronously initializes and unlocks the Web Audio graph inside the user's tap/click
+   * call stack BEFORE any `await` (essential for iOS/macOS Safari and Android gesture gates).
+   */
+  private initAudioContextSync(): void {
     if (typeof window === 'undefined') return;
     if (this.audioCtx) {
-      if (this.audioCtx.state === 'suspended') {
-        await this.audioCtx.resume().catch(() => {});
-      }
+      this.unlockContextSync(this.audioCtx);
       return;
     }
 
@@ -566,9 +689,11 @@ class ServerRelayedVoiceEngine {
       throw new Error('当前浏览器不支持 Web Audio 语音播放');
     }
 
-    const ctx = new AudioCtx({ latencyHint: 'interactive' });
-    if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => {});
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ latencyHint: 'interactive' });
+    } catch {
+      ctx = new AudioCtx();
     }
 
     // Soft speech limiter prevents multi-speaker clipping and protects ears
@@ -579,13 +704,67 @@ class ServerRelayedVoiceEngine {
     compressor.attack.value = 0.004;
     compressor.release.value = 0.14;
 
+    ctx.onstatechange = () => {
+      const suspended = ctx.state !== 'running';
+      if (this.audioSuspended !== suspended) {
+        this.audioSuspended = suspended;
+        if (this.joined) this.emit();
+      }
+      if (this.joined && suspended) {
+        void ctx.resume().catch(() => {});
+      }
+    };
+
     this.audioCtx = ctx;
     this.masterCompressor = compressor;
     this.directSpeakerFallback = false;
 
-    // Route through MediaStreamAudioDestination -> hidden DOM <audio> element so Chromium/Edge/Safari
-    // register remote speech inside the hardware AEC3 echo-cancellation reference path!
-    if (typeof ctx.createMediaStreamDestination === 'function') {
+    // Unlock immediately inside the synchronous user gesture!
+    this.unlockContextSync(ctx);
+  }
+
+  private unlockContextSync(ctx: AudioContext): void {
+    try {
+      const silent = ctx.createBuffer(1, 1, Math.max(8000, ctx.sampleRate || 48000));
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // ignore
+    }
+    if (ctx.state !== 'running') {
+      void ctx.resume().catch(() => {});
+    }
+  }
+
+  /**
+   * Connects the master speech compressor to the most reliable output path for this browser:
+   * - Safari (macOS/iOS), Firefox & ALL Android/mobile browsers -> direct `ctx.destination`
+   *   (avoids the well-known WebKit & Android silent `<audio srcObject=MediaStreamDestination>` bug).
+   * - Desktop Chromium -> `MediaStreamAudioDestination -> hidden <audio>` for hardware AEC3,
+   *   with automatic fallback to direct `ctx.destination`.
+   */
+  private async finalizePlaybackOutput(): Promise<void> {
+    const ctx = this.audioCtx;
+    const compressor = this.masterCompressor;
+    if (!ctx || !compressor) return;
+
+    if (this.directSpeakerFallback || this.outputDestNode) {
+      if (this.outputAudioEl?.paused) {
+        try {
+          await this.outputAudioEl.play();
+        } catch {
+          this.switchToDirectSpeakerFallback();
+        }
+      }
+      return;
+    }
+
+    if (
+      shouldUseDesktopChromiumAecSink() &&
+      typeof ctx.createMediaStreamDestination === 'function'
+    ) {
       const dest = ctx.createMediaStreamDestination();
       compressor.connect(dest);
       const audioEl = document.createElement('audio');
@@ -603,13 +782,60 @@ class ServerRelayedVoiceEngine {
 
       try {
         await audioEl.play();
+        if (audioEl.paused) {
+          this.switchToDirectSpeakerFallback();
+        }
       } catch {
-        // Fallback cleanly to direct Web Audio destination if <audio>.play() is blocked
         this.switchToDirectSpeakerFallback();
       }
     } else {
       this.switchToDirectSpeakerFallback();
     }
+  }
+
+  private async ensureAudioRunning(): Promise<void> {
+    const ctx = this.audioCtx;
+    if (!ctx) return;
+
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Will retry on next user pointer/touch gesture
+      }
+    }
+
+    if (this.outputAudioEl?.paused) {
+      try {
+        await this.outputAudioEl.play();
+      } catch {
+        this.switchToDirectSpeakerFallback();
+      }
+    }
+
+    const nowSuspended = ctx.state !== 'running';
+    if (this.audioSuspended !== nowSuspended) {
+      this.audioSuspended = nowSuspended;
+      if (this.joined) this.emit();
+    }
+  }
+
+  private bindResumeListeners(): void {
+    if (typeof window === 'undefined' || this.gestureResumeBound) return;
+    this.gestureResumeBound = true;
+    window.addEventListener('pointerdown', this.onUserGestureResume, { passive: true });
+    window.addEventListener('touchend', this.onUserGestureResume, { passive: true });
+    window.addEventListener('keydown', this.onUserGestureResume, { passive: true });
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+  }
+
+  private unbindResumeListeners(): void {
+    if (typeof window === 'undefined' || !this.gestureResumeBound) return;
+    this.gestureResumeBound = false;
+    window.removeEventListener('pointerdown', this.onUserGestureResume);
+    window.removeEventListener('touchend', this.onUserGestureResume);
+    window.removeEventListener('keydown', this.onUserGestureResume);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
   }
 
   private switchToDirectSpeakerFallback(): void {
@@ -638,6 +864,30 @@ class ServerRelayedVoiceEngine {
     this.masterCompressor.connect(this.audioCtx.destination);
   }
 
+  private async requestMicrophoneStream(): Promise<MediaStream> {
+    try {
+      // Omit rigid `channelCount: 1` so stereo-only Android HAL & Safari USB mics never fail
+      return await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'NotFoundError') {
+        throw err;
+      }
+      // Graceful retry with bare `{ audio: true }` for strict mobile / OEM browsers
+      return await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+    }
+  }
+
   private async initMicrophoneCapture(): Promise<boolean> {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.error = '当前环境不支持麦克风（需 HTTPS 或 localhost），已进入仅收听模式';
@@ -646,36 +896,37 @@ class ServerRelayedVoiceEngine {
     if (!this.audioCtx) return false;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
+      const stream = await this.requestMicrophoneStream();
 
       this.stopMicrophoneCapture();
       this.localStream = stream;
+      this.capturedChunkCount = 0;
 
       const ctx = this.audioCtx;
+      // Re-resume immediately before building mic graph in case permission modal suspended ctx
+      if (ctx.state !== 'running') {
+        await ctx.resume().catch(() => {});
+      }
+
       const source = ctx.createMediaStreamSource(stream);
       this.micSourceNode = source;
 
-      // Silent 0-gain sink keeps ScriptProcessor / Worklet pulling audio without EVER echoing local mic!
-      const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
-      silentGain.connect(ctx.destination);
-      this.silentSinkGain = silentGain;
+      // Ultra-quiet (-120 dB, below 16-bit DAC quantization floor = exact digital silence at speakers)
+      // non-zero keep-alive sink prevents WebKit/Safari & Android from optimizing away the mic branch!
+      const keepAlive = ctx.createGain();
+      keepAlive.gain.value = 1e-6;
+      keepAlive.connect(ctx.destination);
+      this.keepAliveGain = keepAlive;
 
       const attachedWorklet = await this.tryAttachCaptureWorklet(
         ctx,
         source,
-        silentGain,
+        keepAlive,
       );
-      if (!attachedWorklet) {
-        this.attachScriptProcessorFallback(ctx, source, silentGain);
+      if (attachedWorklet) {
+        this.armWorkletWatchdog(ctx, source, keepAlive);
+      } else {
+        this.attachScriptProcessorFallback(ctx, source, keepAlive);
       }
 
       return true;
@@ -692,36 +943,90 @@ class ServerRelayedVoiceEngine {
     }
   }
 
+  /**
+   * If AudioWorklet connects without throwing yet delivers 0 PCM buffers within 1200ms
+   * (a known quirk on certain Safari versions & Android OEM WebViews), seamlessly hot-swap
+   * to ScriptProcessorNode so outgoing microphone capture always works.
+   */
+  private armWorkletWatchdog(
+    ctx: AudioContext,
+    source: MediaStreamAudioSourceNode,
+    keepAlive: GainNode,
+  ): void {
+    this.clearCaptureWatchdog();
+    this.captureWatchdogTimer = setTimeout(() => {
+      this.captureWatchdogTimer = null;
+      if (
+        !this.joined ||
+        this.listenOnly ||
+        !this.workletNode ||
+        this.audioCtx !== ctx ||
+        this.micSourceNode !== source ||
+        this.capturedChunkCount > 0
+      ) {
+        return;
+      }
+
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.workletNode = null;
+      this.attachScriptProcessorFallback(ctx, source, keepAlive);
+    }, 1200);
+  }
+
+  private clearCaptureWatchdog(): void {
+    if (this.captureWatchdogTimer !== null) {
+      clearTimeout(this.captureWatchdogTimer);
+      this.captureWatchdogTimer = null;
+    }
+  }
+
   private async tryAttachCaptureWorklet(
     ctx: AudioContext,
     source: MediaStreamAudioSourceNode,
-    silentGain: GainNode,
+    keepAlive: GainNode,
   ): Promise<boolean> {
-    if (
-      !ctx.audioWorklet ||
-      typeof AudioWorkletNode === 'undefined' ||
-      typeof Blob === 'undefined' ||
-      typeof URL === 'undefined'
-    ) {
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
       return false;
     }
 
     try {
       if (!this.workletLoadedCtx.has(ctx)) {
-        const blob = new Blob([CAPTURE_WORKLET_CODE], {
-          type: 'application/javascript',
-        });
-        const blobUrl = URL.createObjectURL(blob);
+        const base =
+          (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || '/';
+        const staticUrl = `${base}voice-capture-worklet.js`;
+        let loaded = false;
         try {
-          await ctx.audioWorklet.addModule(blobUrl);
-          this.workletLoadedCtx.add(ctx);
-        } finally {
-          try {
-            URL.revokeObjectURL(blobUrl);
-          } catch {
-            // ignore
+          await ctx.audioWorklet.addModule(staticUrl);
+          loaded = true;
+        } catch {
+          // Fallback to inline Blob module if static path is unavailable in test/custom hosts
+          if (typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+            const blob = new Blob([FALLBACK_WORKLET_CODE], {
+              type: 'application/javascript',
+            });
+            const blobUrl = URL.createObjectURL(blob);
+            try {
+              await ctx.audioWorklet.addModule(blobUrl);
+              loaded = true;
+            } finally {
+              // Delay revocation slightly so Safari finishes reading the module script
+              setTimeout(() => {
+                try {
+                  URL.revokeObjectURL(blobUrl);
+                } catch {
+                  // ignore
+                }
+              }, 2000);
+            }
           }
         }
+        if (!loaded) return false;
+        this.workletLoadedCtx.add(ctx);
       }
 
       if (!this.audioCtx || this.audioCtx !== ctx) {
@@ -731,16 +1036,29 @@ class ServerRelayedVoiceEngine {
       const worklet = new AudioWorkletNode(ctx, 'splendor-mic-capture', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
-        channelCount: 1,
+        outputChannelCount: [1],
       });
-      worklet.port.onmessage = (e: MessageEvent<Float32Array>) => {
-        if (e.data instanceof Float32Array) {
-          this.handleCapturedPcmChunk(e.data, ctx.sampleRate);
+      worklet.port.onmessage = (e: MessageEvent<ArrayBuffer | ArrayBufferView>) => {
+        const data = e.data;
+        let pcm: Float32Array | null = null;
+        if (data instanceof ArrayBuffer) {
+          pcm = new Float32Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          // Realm-safe view extraction (never fails cross-realm instanceof Float32Array in WebKit)
+          pcm = new Float32Array(
+            data.buffer,
+            data.byteOffset,
+            Math.floor(data.byteLength / 4),
+          );
+        }
+        if (pcm && pcm.length > 0) {
+          this.capturedChunkCount += 1;
+          this.handleCapturedPcmChunk(pcm, ctx.sampleRate);
         }
       };
 
       source.connect(worklet);
-      worklet.connect(silentGain);
+      worklet.connect(keepAlive);
       this.workletNode = worklet;
       return true;
     } catch {
@@ -751,16 +1069,34 @@ class ServerRelayedVoiceEngine {
   private attachScriptProcessorFallback(
     ctx: AudioContext,
     source: MediaStreamAudioSourceNode,
-    silentGain: GainNode,
+    keepAlive: GainNode,
   ): void {
-    const proc = ctx.createScriptProcessor(2048, 1, 1);
-    proc.onaudioprocess = (ev) => {
-      const ch = ev.inputBuffer.getChannelData(0);
-      this.handleCapturedPcmChunk(ch, ctx.sampleRate);
-    };
-    source.connect(proc);
-    proc.connect(silentGain);
-    this.scriptNode = proc;
+    if (typeof ctx.createScriptProcessor !== 'function') return;
+    try {
+      const proc = ctx.createScriptProcessor(2048, 2, 1);
+      proc.onaudioprocess = (ev) => {
+        const inBuf = ev.inputBuffer;
+        const ch0 = inBuf.getChannelData(0);
+        const ch1 = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : null;
+        this.capturedChunkCount += 1;
+        if (ch1) {
+          const mixed = new Float32Array(ch0.length);
+          for (let i = 0; i < ch0.length; i++) {
+            mixed[i] = (ch0[i] + ch1[i]) * 0.5;
+          }
+          this.handleCapturedPcmChunk(mixed, ctx.sampleRate);
+        } else {
+          this.handleCapturedPcmChunk(ch0, ctx.sampleRate);
+        }
+        // Explicitly silence output channel so zero mic loopback ever reaches keepAlive
+        ev.outputBuffer.getChannelData(0).fill(0);
+      };
+      source.connect(proc);
+      proc.connect(keepAlive);
+      this.scriptNode = proc;
+    } catch {
+      // ignore
+    }
   }
 
   private handleCapturedPcmChunk(
@@ -894,6 +1230,14 @@ class ServerRelayedVoiceEngine {
       const now = performance.now();
       let changed = false;
 
+      if (this.audioCtx) {
+        const nowSuspended = this.audioCtx.state !== 'running';
+        if (this.audioSuspended !== nowSuspended) {
+          this.audioSuspended = nowSuspended;
+          changed = true;
+        }
+      }
+
       if (this.selfPlayerId && this.speakingIds[this.selfPlayerId]) {
         if (this.selfMuted || now - this.lastLocalVoiceAt > MIC_VAD_HOLD_MS) {
           this.speakingIds[this.selfPlayerId] = false;
@@ -945,6 +1289,7 @@ class ServerRelayedVoiceEngine {
   }
 
   private stopMicrophoneCapture(): void {
+    this.clearCaptureWatchdog();
     if (this.workletNode) {
       try {
         this.workletNode.port.onmessage = null;
@@ -971,13 +1316,13 @@ class ServerRelayedVoiceEngine {
       }
       this.micSourceNode = null;
     }
-    if (this.silentSinkGain) {
+    if (this.keepAliveGain) {
       try {
-        this.silentSinkGain.disconnect();
+        this.keepAliveGain.disconnect();
       } catch {
         // ignore
       }
-      this.silentSinkGain = null;
+      this.keepAliveGain = null;
     }
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
@@ -1018,6 +1363,7 @@ class ServerRelayedVoiceEngine {
 
     if (this.audioCtx) {
       try {
+        this.audioCtx.onstatechange = null;
         void this.audioCtx.close();
       } catch {
         // ignore

@@ -25,6 +25,7 @@ export function VoiceControllerButton() {
   const voiceJoined = useGameStore((s) => s.voiceJoined);
   const voiceSelfMuted = useGameStore((s) => s.voiceSelfMuted);
   const voiceListenOnly = useGameStore((s) => s.voiceListenOnly);
+  const voiceAudioSuspended = useGameStore((s) => s.voiceAudioSuspended);
   const voiceError = useGameStore((s) => s.voiceError);
   const voiceSpeakingIds = useGameStore((s) => s.voiceSpeakingIds);
   const voicePeerStates = useGameStore((s) => s.voicePeerStates);
@@ -33,6 +34,7 @@ export function VoiceControllerButton() {
   const joinVoice = useGameStore((s) => s.joinVoice);
   const leaveVoice = useGameStore((s) => s.leaveVoice);
   const toggleVoiceSelfMute = useGameStore((s) => s.toggleVoiceSelfMute);
+  const resumeVoiceAudio = useGameStore((s) => s.resumeVoiceAudio);
   const setPeerVoiceVolume = useGameStore((s) => s.setPeerVoiceVolume);
   const togglePeerVoiceMuted = useGameStore((s) => s.togglePeerVoiceMuted);
 
@@ -293,6 +295,16 @@ export function VoiceControllerButton() {
                     )}
                   </button>
                 </div>
+              )}
+
+              {voiceJoined && voiceAudioSuspended && (
+                <button
+                  type="button"
+                  onClick={() => void resumeVoiceAudio()}
+                  className={`w-full rounded-[7px] px-2.5 py-2 bg-[#4a3414]/92 hover:bg-[#5e4219] border border-[#f0cf7b]/65 text-[11.5px] font-semibold text-[#fff1c6] text-center cursor-pointer ${BUTTON_MOTION}`}
+                >
+                  音频已被浏览器暂停，点击立即恢复收听与通话
+                </button>
               )}
 
               {voiceError && (

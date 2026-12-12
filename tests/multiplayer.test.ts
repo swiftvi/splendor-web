@@ -16,6 +16,7 @@ import {
   decodeVoiceFrame,
   downsampleTo16k,
   encodeVoiceFrame,
+  upsampleFrom16k,
   wrapServerVoiceRelayPacket,
 } from '../src/audio/voiceCodec';
 import type { ServerMessage } from '../src/transport/multiplayerProtocol';
@@ -414,7 +415,15 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     }
     expect(total48Out).toBe(1024);
 
-    // 3. Reject malformed packets cleanly
+    // 3. Native-rate upsampling (16 kHz -> 48 kHz & 44.1 kHz) for Safari & Android createBuffer safety
+    const upState48 = { lastSample: 0 };
+    const up48 = upsampleFrom16k(decoded!.samples, 48000, upState48);
+    expect(up48.length).toBe(1920);
+    const upState44 = { lastSample: 0 };
+    const up44 = upsampleFrom16k(decoded!.samples, 44100, upState44);
+    expect(up44.length).toBe(1764);
+
+    // 4. Reject malformed packets cleanly
     expect(wrapServerVoiceRelayPacket('p1', new Uint8Array([0x00, 0x01, 0x02]))).toBeNull();
     expect(decodeVoiceFrame(new Uint8Array([0x56, 0x99, 1, 65, 0, 0, 0, 0, 0, 0, 0, 0]))).toBeNull();
   });

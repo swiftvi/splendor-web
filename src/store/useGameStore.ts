@@ -510,6 +510,7 @@ export interface GameStoreState {
   voiceJoined: boolean;
   voiceSelfMuted: boolean;
   voiceListenOnly: boolean;
+  voiceAudioSuspended: boolean;
   voiceError: string | null;
   voiceSpeakingIds: Record<string, boolean>;
   voiceConnectedPeerIds: Record<string, boolean>;
@@ -560,6 +561,7 @@ export interface GameStoreState {
   joinVoice: () => Promise<void>;
   leaveVoice: () => void;
   toggleVoiceSelfMute: () => Promise<void>;
+  resumeVoiceAudio: () => Promise<void>;
   setPeerVoiceVolume: (playerId: string, volume: number) => void;
   togglePeerVoiceMuted: (playerId: string) => void;
   toggleStageToken: (color: GemColor) => void;
@@ -934,6 +936,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         voiceJoined: snap.joined,
         voiceSelfMuted: snap.selfMuted,
         voiceListenOnly: snap.listenOnly,
+        voiceAudioSuspended: snap.audioSuspended,
         voiceError: snap.error,
         voiceSpeakingIds: snap.speakingIds,
         voiceConnectedPeerIds: snap.connectedPeerIds,
@@ -1202,6 +1205,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     voiceJoined: false,
     voiceSelfMuted: false,
     voiceListenOnly: false,
+    voiceAudioSuspended: false,
     voiceError: null,
     voiceSpeakingIds: {},
     voiceConnectedPeerIds: {},
@@ -1415,6 +1419,10 @@ export const useGameStore = create<GameStoreState>((set, get) => {
 
     toggleVoiceSelfMute: async () => {
       await voiceEngine.toggleSelfMute();
+    },
+
+    resumeVoiceAudio: async () => {
+      await voiceEngine.resumeAudio();
     },
 
     setPeerVoiceVolume: (playerId, volume) => {

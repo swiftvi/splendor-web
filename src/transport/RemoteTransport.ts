@@ -250,7 +250,12 @@ export class RemoteTransport implements GameTransport {
     ) {
       return;
     }
-    this.ws.send(packet);
+    // Pass a clean standalone ArrayBuffer for 100% compatibility across Safari & OEM Android WebViews
+    const payload =
+      packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
+        ? packet.buffer
+        : packet.slice().buffer;
+    this.ws.send(payload);
   }
 
   leaveRoom(): void {

@@ -1,3 +1,12 @@
+function isMobileVoiceSessionPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1)
+  );
+}
+
 /**
  * Dedicated looping BGM controller with smooth fade-in/fade-out
  * and automatic browser autoplay-policy unlock on first user gesture.
@@ -8,6 +17,7 @@ class BgmPlayer {
   private playing = false;
   private bgmVolume = 0.55;
   private voiceDucking = false;
+  private pausedForVoice = false;
   private fadeFrame: number | null = null;
   private unlockBound = false;
   private listeners = new Set<(playing: boolean) => void>();
@@ -136,10 +146,32 @@ class BgmPlayer {
     this.syncLiveVolume();
   }
 
-  /** Smoothly attenuates BGM while voice chat is active so mic AEC has clean headroom */
+  /**
+   * Smoothly attenuates BGM while voice chat is active so mic AEC has clean headroom.
+   * On iOS / mobile browsers where HTMLAudioElement.volume is hardware-locked (and media
+   * playback can conflict with PlayAndRecord voice routing), cleanly pauses BGM during voice
+   * and resumes automatically on leaving voice.
+   */
   setVoiceDucking(active: boolean): void {
     if (this.voiceDucking === active) return;
     this.voiceDucking = active;
+
+    if (isMobileVoiceSessionPlatform()) {
+      if (active) {
+        if (this.audio && this.playing && this.enabled) {
+          this.pausedForVoice = true;
+          this.cancelFade();
+          this.audio.pause();
+        }
+      } else if (this.pausedForVoice) {
+        this.pausedForVoice = false;
+        if (this.enabled) {
+          void this.play();
+        }
+      }
+      return;
+    }
+
     if (this.audio && this.playing && this.enabled) {
       this.fadeTo(this.getEffectiveVolume(), 260);
     }

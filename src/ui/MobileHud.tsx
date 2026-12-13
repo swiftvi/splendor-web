@@ -737,12 +737,38 @@ export function MobilePlayerDock({
   );
   const inspected = useGameStore((s) => s.inspected);
   const inspectTarget = useGameStore((s) => s.inspectTarget);
+  const turnCueSeq = useGameStore((s) => s.turnCueSeq);
   const canLocalAct = useGameStore(selectCanLocalHumanAct);
 
   const player = game.players[primaryPlayerIndex];
   const activePlayer = game.players[game.currentPlayerIndex];
   const isMyTurn =
     game.currentPlayerIndex === primaryPlayerIndex && canLocalAct;
+  const mobileTurnBadge = isMyTurn
+    ? game.phase === 'DISCARD_TOKENS'
+      ? {
+          label: '弃置筹码',
+          shortLabel: '弃置',
+          className:
+            'bg-[#4a1d24]/92 border-[#e48c98]/68 text-[#ffd7dc] shadow-[0_0_8px_rgba(228,140,152,0.28)]',
+          dotClass: 'bg-[#f49ca8]',
+        }
+      : game.phase === 'CHOOSE_NOBLE'
+        ? {
+            label: '选择贵族',
+            shortLabel: '选贵族',
+            className:
+              'bg-[#423012]/94 border-[#f8de8f]/82 text-[#fff4ce] shadow-[0_0_10px_rgba(248,222,143,0.34)]',
+            dotClass: 'bg-[#fff2be]',
+          }
+        : {
+            label: '你的回合',
+            shortLabel: '你的回合',
+            className:
+              'bg-gradient-to-b from-[#453315]/95 to-[#2c1f0c]/95 border-[#ecc974]/78 text-[#fce9b5] shadow-[0_0_8px_rgba(236,201,116,0.28)]',
+            dotClass: 'bg-[#ffe9a6]',
+          }
+    : null;
   const hideReservesForHandoff = pendingHandoffPlayerIndex !== null;
   const myLatencyMs =
     connectionMode === 'remote'
@@ -814,12 +840,38 @@ export function MobilePlayerDock({
         <div
           data-player-seat={player.id}
           data-seat-edge="bottom"
-          className={`pointer-events-auto relative h-[46px] max-w-[780px] w-full rounded-[12px] px-2.5 border flex items-center justify-between gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.68)] ${
+          className={`pointer-events-auto relative h-[46px] max-w-[780px] w-full rounded-[12px] px-2.5 border flex items-center justify-between gap-2 transition-[border-color,box-shadow] duration-200 ${
             isMyTurn
-              ? 'bg-gradient-to-b from-[#2b2116]/97 to-[#14100c]/98 border-[#e4c378]/72'
-              : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/28'
+              ? 'bg-gradient-to-b from-[#302417]/97 to-[#15110c]/98 border-[#f0cf7d]/88 shadow-[0_0_24px_rgba(240,207,125,0.28),0_8px_24px_rgba(0,0,0,0.68)]'
+              : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/28 shadow-[0_8px_24px_rgba(0,0,0,0.68)]'
           }`}
         >
+          {isMyTurn && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-[10px] left-[12%] right-[12%] h-[12px] hud-turn-ambient-halo"
+              style={{
+                background:
+                  'radial-gradient(ellipse 68% 100% at 50% 100%, rgba(246, 214, 128, 0.46) 0%, transparent 82%)',
+              }}
+            />
+          )}
+          {isMyTurn && turnCueSeq > 0 && (
+            <>
+              <span
+                key={`mob-land-sheen-${turnCueSeq}`}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-[12px] overflow-hidden"
+              >
+                <span className="hud-turn-sheen-sweep" />
+              </span>
+              <span
+                key={`mob-land-turn-flash-${turnCueSeq}`}
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-[2px] rounded-[13px] border border-[#f8df96]/92 hud-turn-dock-flash"
+              />
+            </>
+          )}
           {latestNobleImpact && (
             <span
               key={`mob-dock-land-flash-${latestNobleImpact.id}`}
@@ -855,9 +907,23 @@ export function MobilePlayerDock({
               size={28}
             />
             <div className="flex flex-col leading-none min-w-0">
-              <span className="font-display text-[12px] font-bold text-[#f6eedb] truncate max-w-[74px]">
-                {player.name}
-              </span>
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="font-display text-[12px] font-bold text-[#f6eedb] truncate max-w-[74px]">
+                  {player.name}
+                </span>
+                {mobileTurnBadge && (
+                  <span
+                    data-turn-badge="active"
+                    className={`shrink-0 inline-flex items-center gap-0.5 px-1 py-[1.5px] rounded-[4px] border text-[9px] font-bold leading-none ${mobileTurnBadge.className}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-[3.5px] h-[3.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
+                    />
+                    {mobileTurnBadge.shortLabel}
+                  </span>
+                )}
+              </div>
               <span
                 className={`text-[10px] font-semibold mt-[2px] tabular-nums ${
                   isTokenOver
@@ -944,12 +1010,38 @@ export function MobilePlayerDock({
       <div
         data-player-seat={player.id}
         data-seat-edge="bottom"
-        className={`pointer-events-auto relative w-full max-w-[436px] rounded-[14px] px-2.5 py-2 border flex flex-col gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.72)] ${
+        className={`pointer-events-auto relative w-full max-w-[436px] rounded-[14px] px-2.5 py-2 border flex flex-col gap-2 transition-[border-color,box-shadow] duration-200 ${
           isMyTurn
-            ? 'bg-gradient-to-b from-[#2b2116]/97 to-[#14100c]/98 border-[#e5c47a]/75 shadow-[0_0_20px_rgba(226,194,118,0.18)]'
-            : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/30'
+            ? 'bg-gradient-to-b from-[#312517]/97 to-[#15110c]/98 border-[#f0cf7d]/90 shadow-[0_0_26px_rgba(240,207,125,0.32),0_10px_28px_rgba(0,0,0,0.74)]'
+            : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/30 shadow-[0_10px_28px_rgba(0,0,0,0.72)]'
         }`}
       >
+        {isMyTurn && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-[9px] left-[12%] right-[12%] h-[11px] hud-turn-ambient-halo"
+            style={{
+              background:
+                'radial-gradient(ellipse 68% 100% at 50% 100%, rgba(246, 214, 128, 0.46) 0%, transparent 82%)',
+            }}
+          />
+        )}
+        {isMyTurn && turnCueSeq > 0 && (
+          <>
+            <span
+              key={`mob-port-sheen-${turnCueSeq}`}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 rounded-[14px] overflow-hidden"
+            >
+              <span className="hud-turn-sheen-sweep" />
+            </span>
+            <span
+              key={`mob-port-turn-flash-${turnCueSeq}`}
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-[2px] rounded-[15px] border border-[#f8df96]/92 hud-turn-dock-flash"
+            />
+          </>
+        )}
         {latestNobleImpact && (
           <span
             key={`mob-dock-port-flash-${latestNobleImpact.id}`}
@@ -995,13 +1087,24 @@ export function MobilePlayerDock({
                 <span className="font-display text-[13px] font-bold text-[#f8f0dc] truncate">
                   {player.name}
                 </span>
-                {!isMyTurn &&
+                {mobileTurnBadge ? (
+                  <span
+                    data-turn-badge="active"
+                    className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[4px] border text-[9.5px] font-bold tracking-[0.04em] leading-none ${mobileTurnBadge.className}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-[4px] h-[4px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
+                    />
+                    {mobileTurnBadge.label}
+                  </span>
+                ) : !isMyTurn &&
                   game.phase !== 'GAME_OVER' &&
-                  activePlayer.id !== player.id && (
+                  activePlayer.id !== player.id ? (
                     <span className="text-[10px] text-[#a99e8a] truncate">
                       等待 {activePlayer.name}
                     </span>
-                  )}
+                  ) : null}
               </div>
               <div className="flex items-center gap-2 mt-[4px] text-[10.5px] tabular-nums leading-none">
                 <span

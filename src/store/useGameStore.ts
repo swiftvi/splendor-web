@@ -598,6 +598,11 @@ export interface GameStoreState {
   cardPurchaseEffects: CardPurchaseEffect[];
   nobleVisitEffects: NobleVisitEffect[];
   dockImpacts: DockImpactEvent[];
+  /** Increments strictly on fresh transitions into the local player's turn (drives sound + golden rim/dock cue) */
+  turnCueSeq: number;
+  turnCueLabel: string;
+  turnCueAt: number;
+  pendingTurnCueReveal: boolean;
   vfxTimeScale: number;
   bgmVolume: number;
   sfxVolume: number;
@@ -809,12 +814,35 @@ const shouldOpenInviteModalOnBoot = Boolean(
 export const useGameStore = create<GameStoreState>((set, get) => {
   let silentReconnectInFlight = false;
   let handoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let turnCueSoundTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearHandoffTimer = () => {
     if (handoffTimer !== null) {
       clearTimeout(handoffTimer);
       handoffTimer = null;
     }
+  };
+
+  const clearTurnCueSoundTimer = () => {
+    if (turnCueSoundTimer !== null) {
+      clearTimeout(turnCueSoundTimer);
+      turnCueSoundTimer = null;
+    }
+  };
+
+  const scheduleYourTurnSound = (delayMs: number, expectedSeq: number) => {
+    clearTurnCueSoundTimer();
+    turnCueSoundTimer = setTimeout(() => {
+      turnCueSoundTimer = null;
+      const latest = get();
+      if (
+        latest.game.seq === expectedSeq &&
+        latest.game.phase !== 'GAME_OVER' &&
+        selectCanLocalHumanAct(latest)
+      ) {
+        soundEngine.playYourTurn();
+      }
+    }, delayMs);
   };
 
   const handleStateUpdate = (nextState: GameState) => {
@@ -824,7 +852,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     // Fresh match or rematch broadcast from remote server
     if (cur.connectionMode === 'remote' && nextState.seq === 0) {
       clearHandoffTimer();
+      clearTurnCueSoundTimer();
       soundEngine.playCardTap();
+      const startsAsMyTurn =
+        cur.localSeatIndex !== null &&
+        nextState.currentPlayerIndex === cur.localSeatIndex &&
+        nextState.players[cur.localSeatIndex]?.type === 'human';
+      const hiddenNow = isDocumentHidden();
+      const now = performance.now();
       set({
         game: nextState,
         onlineStatus: 'playing',
@@ -838,8 +873,15 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         cardPurchaseEffects: [],
         nobleVisitEffects: [],
         dockImpacts: [],
+        turnCueSeq: startsAsMyTurn && !hiddenNow ? cur.turnCueSeq + 1 : cur.turnCueSeq,
+        turnCueLabel: '轮到你了',
+        turnCueAt: startsAsMyTurn && !hiddenNow ? now : cur.turnCueAt,
+        pendingTurnCueReveal: startsAsMyTurn && hiddenNow,
         showSetupModal: false,
       });
+      if (startsAsMyTurn) {
+        scheduleYourTurnSound(260, nextState.seq);
+      }
       return;
     }
 
@@ -898,6 +940,28 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         nextConfirmedHuman = nextIdx;
       }
     }
+
+    const prevCanLocalAct = selectCanLocalHumanAct(cur);
+    const nextPendingHandoff =
+      nextState.phase === 'GAME_OVER' ? null : cur.pendingHandoffPlayerIndex;
+    const nextCanLocalAct = selectCanLocalHumanAct({
+      connectionMode: cur.connectionMode,
+      onlineStatus: cur.connectionMode === 'remote' ? 'playing' : cur.onlineStatus,
+      localSeatIndex: cur.localSeatIndex,
+      localPassHandoffEnabled: cur.localPassHandoffEnabled,
+      pendingHandoffPlayerIndex: nextPendingHandoff,
+      lastConfirmedHumanIndex: nextConfirmedHuman,
+      game: nextState,
+    });
+    const enteredMyTurn =
+      nextCanLocalAct &&
+      !shouldTriggerHandoff &&
+      (!prevCanLocalAct ||
+        prevState.currentPlayerIndex !== nextState.currentPlayerIndex);
+    const hiddenForTurnCue = isDocumentHidden();
+    const turnCueLabel =
+      isLocalMultiHuman && nextPlayer ? `轮到 ${nextPlayer.name}` : '轮到你了';
+    const hasOpponentNobleNow = nobleEffects.some((n) => !n.isLocalSelf);
 
     set((prev) => {
       let nextInspected: InspectedTarget | null = null;
@@ -987,8 +1051,26 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         cardPurchaseEffects: nextCardEffects,
         nobleVisitEffects: nextNobleEffects,
         dockImpacts: nextImpacts,
+        turnCueSeq:
+          enteredMyTurn && !hiddenForTurnCue
+            ? prev.turnCueSeq + 1
+            : prev.turnCueSeq,
+        turnCueLabel: enteredMyTurn ? turnCueLabel : prev.turnCueLabel,
+        turnCueAt: enteredMyTurn && !hiddenForTurnCue ? now : prev.turnCueAt,
+        pendingTurnCueReveal: enteredMyTurn
+          ? hiddenForTurnCue
+          : nextCanLocalAct
+            ? prev.pendingTurnCueReveal
+            : false,
       };
     });
+
+    if (enteredMyTurn) {
+      // Space the turn bell cleanly after opponent chips/cards (or after an opponent's noble harp roll)
+      scheduleYourTurnSound(hasOpponentNobleNow ? 1950 : 170, nextState.seq);
+    } else if (!nextCanLocalAct || nextState.phase === 'GAME_OVER') {
+      clearTurnCueSoundTimer();
+    }
 
     if (shouldTriggerHandoff) {
       clearHandoffTimer();
@@ -1078,6 +1160,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     winningPoints = WINNING_POINTS,
   ) => {
     clearHandoffTimer();
+    clearTurnCueSoundTimer();
     resetVoiceSession();
     const cur = get();
     if (cur.transport instanceof RemoteTransport) {
@@ -1097,6 +1180,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       return cur.transport;
     }
     clearHandoffTimer();
+    clearTurnCueSoundTimer();
     cur.transport.dispose();
     const remote = new RemoteTransport(cur.game, {
       onRoomJoined: ({ room, seatIndex, game }) => {
@@ -1338,6 +1422,10 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     cardPurchaseEffects: [],
     nobleVisitEffects: [],
     dockImpacts: [],
+    turnCueSeq: 0,
+    turnCueLabel: '轮到你了',
+    turnCueAt: 0,
+    pendingTurnCueReveal: false,
     vfxTimeScale: 1,
     bgmVolume: initialAudioPrefs.bgmVolume,
     sfxVolume: initialAudioPrefs.sfxVolume,
@@ -1352,6 +1440,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
 
     startNewGame: (players, options) => {
       clearHandoffTimer();
+      clearTurnCueSoundTimer();
       soundEngine.playCardTap();
       const winningPoints = clampWinningPoints(options?.winningPoints);
       const passHandoff = options?.passHandoff ?? get().localPassHandoffEnabled;
@@ -1364,6 +1453,10 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       }
       const nextGame = activeTransport.getState();
       const firstHumanIdx = nextGame.players.findIndex((p) => p.type === 'human');
+      const firstStartsHuman = nextGame.players[0]?.type === 'human';
+      const isMultiHuman =
+        nextGame.players.filter((p) => p.type === 'human').length >= 2;
+      const now = performance.now();
       set({
         transport: activeTransport,
         connectionMode: 'local',
@@ -1389,9 +1482,19 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         cardPurchaseEffects: [],
         nobleVisitEffects: [],
         dockImpacts: [],
+        turnCueSeq: firstStartsHuman ? cur.turnCueSeq + 1 : cur.turnCueSeq,
+        turnCueLabel:
+          isMultiHuman && nextGame.players[0]
+            ? `轮到 ${nextGame.players[0].name}`
+            : '轮到你了',
+        turnCueAt: firstStartsHuman ? now : cur.turnCueAt,
+        pendingTurnCueReveal: false,
         showSetupModal: false,
         toast: null,
       });
+      if (firstStartsHuman) {
+        scheduleYourTurnSound(220, nextGame.seq);
+      }
     },
 
     setLocalPassHandoffEnabled: (enabled) => {
@@ -1417,13 +1520,20 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const cur = get();
       const targetIdx =
         cur.pendingHandoffPlayerIndex ?? cur.game.currentPlayerIndex;
+      const incoming = cur.game.players[targetIdx];
+      const now = performance.now();
       soundEngine.playCardTap();
       set({
         pendingHandoffPlayerIndex: null,
         lastConfirmedHumanIndex: targetIdx,
         stagedTokens: {},
         inspected: null,
+        turnCueSeq: cur.turnCueSeq + 1,
+        turnCueLabel: incoming ? `轮到 ${incoming.name}` : '轮到你了',
+        turnCueAt: now,
+        pendingTurnCueReveal: false,
       });
+      scheduleYourTurnSound(85, cur.game.seq);
     },
 
     createOnlineRoom: (name, winningPoints) => {
@@ -1872,42 +1982,54 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     resumePendingNobleVisuals: () => {
       if (isDocumentHidden()) return;
       const cur = get();
-      if (
-        !cur.nobleVisitEffects.some((n) => n.pendingReveal) &&
-        !cur.dockImpacts.some((d) => d.pendingReveal)
-      ) {
+      const hasPendingNobles =
+        cur.nobleVisitEffects.some((n) => n.pendingReveal) ||
+        cur.dockImpacts.some((d) => d.pendingReveal);
+      const shouldReplayTurnCue =
+        cur.pendingTurnCueReveal && selectCanLocalHumanAct(cur);
+      if (!hasPendingNobles && !shouldReplayTurnCue) {
+        if (cur.pendingTurnCueReveal) {
+          set({ pendingTurnCueReveal: false });
+        }
         return;
       }
       const now = performance.now();
       const scale = Math.max(0.05, cur.vfxTimeScale);
       const resumedImpactIds = new Set<string>();
       set((prev) => {
-        const nextNobles = prev.nobleVisitEffects
-          .filter((n) => isNobleEffectActive(n, now, scale))
-          .map((n) => {
-            if (!n.pendingReveal) return n;
-            if (n.impactId) resumedImpactIds.add(n.impactId);
-            return {
-              ...n,
-              pendingReveal: false,
-              startDelayMs: 0,
-              createdAt: now,
-            };
-          });
-        const nextImpacts = prev.dockImpacts
-          .filter((d) => isDockImpactActive(d, now, scale))
-          .map((d) => {
-            if (!d.pendingReveal && !resumedImpactIds.has(d.id)) return d;
-            return {
-              ...d,
-              pendingReveal: false,
-              createdAt: now,
-              triggerAt: now + NOBLE_VISIT_IMPACT_DELAY_MS / scale,
-            };
-          });
+        const nextNobles = hasPendingNobles
+          ? prev.nobleVisitEffects
+              .filter((n) => isNobleEffectActive(n, now, scale))
+              .map((n) => {
+                if (!n.pendingReveal) return n;
+                if (n.impactId) resumedImpactIds.add(n.impactId);
+                return {
+                  ...n,
+                  pendingReveal: false,
+                  startDelayMs: 0,
+                  createdAt: now,
+                };
+              })
+          : prev.nobleVisitEffects;
+        const nextImpacts = hasPendingNobles
+          ? prev.dockImpacts
+              .filter((d) => isDockImpactActive(d, now, scale))
+              .map((d) => {
+                if (!d.pendingReveal && !resumedImpactIds.has(d.id)) return d;
+                return {
+                  ...d,
+                  pendingReveal: false,
+                  createdAt: now,
+                  triggerAt: now + NOBLE_VISIT_IMPACT_DELAY_MS / scale,
+                };
+              })
+          : prev.dockImpacts;
         return {
           nobleVisitEffects: nextNobles,
           dockImpacts: nextImpacts,
+          turnCueSeq: shouldReplayTurnCue ? prev.turnCueSeq + 1 : prev.turnCueSeq,
+          turnCueAt: shouldReplayTurnCue ? now : prev.turnCueAt,
+          pendingTurnCueReveal: false,
         };
       });
     },
@@ -2156,6 +2278,15 @@ if (import.meta.env.DEV && typeof window !== 'undefined') {
         nobleVisitEffects: [],
         cardPurchaseEffects: [],
       });
+    },
+    previewYourTurn: (label = '轮到你了') => {
+      soundEngine.playYourTurn();
+      useGameStore.setState((prev) => ({
+        turnCueSeq: prev.turnCueSeq + 1,
+        turnCueLabel: label,
+        turnCueAt: performance.now(),
+        pendingTurnCueReveal: false,
+      }));
     },
   };
 

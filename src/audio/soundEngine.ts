@@ -1197,6 +1197,60 @@ class SoundEngine {
     });
   }
 
+  /**
+   * Warm, luminous two-note Renaissance salon chime + soft gut-harp open fifth (E5 -> B5)
+   * signaling the start of the local player's turn. Clear even from a background tab, yet never shrill.
+   */
+  playYourTurn(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const out = this.getOutputNode(ctx);
+
+    const playBellNote = (freq: number, startTime: number, dur: number, peak: number) => {
+      // Soft parlor bell low-pass warmth so upper harmonics gleam without harshness
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(5200, startTime);
+      lp.frequency.exponentialRampToValueAtTime(2100, startTime + dur);
+      lp.Q.setValueAtTime(0.7, startTime);
+      lp.connect(out);
+
+      const partials: readonly [number, number, number][] = [
+        [1.0, 1.0, 1.0],
+        [2.0, 0.28, 0.56],
+        [3.0, 0.1, 0.28],
+      ];
+
+      for (const [ratio, weight, decayScale] of partials) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq * ratio, startTime);
+
+        const g = ctx.createGain();
+        const noteDur = dur * decayScale;
+        g.gain.setValueAtTime(0.0001, startTime);
+        g.gain.linearRampToValueAtTime(peak * weight, startTime + 0.0045);
+        g.gain.exponentialRampToValueAtTime(0.0001, startTime + noteDur);
+
+        osc.connect(g);
+        g.connect(lp);
+        osc.start(startTime);
+        osc.stop(startTime + noteDur + 0.03);
+      }
+    };
+
+    // Subtle wooden-table felt tap anchoring the chime in the physical parlor
+    this.playWoodFormantImpulse(ctx, now, [290, 520], 0.065, 0.032, [8.5, 11.0]);
+
+    // Rising crystalline open-fifth salon chime (E5 -> B5) + warm gut-lute octave undertone
+    playBellNote(659.25, now + 0.01, 0.48, 0.155);
+    this.playPluckedLuteNote(ctx, 329.63, now + 0.01, 0.44, 0.095);
+
+    playBellNote(987.77, now + 0.125, 0.68, 0.175);
+    this.playPluckedLuteNote(ctx, 493.88, now + 0.125, 0.62, 0.11);
+  }
+
   /** Polite muffled hollow-oak double thud for blocked/invalid action */
   playError(): void {
     const ctx = this.ensureContext();

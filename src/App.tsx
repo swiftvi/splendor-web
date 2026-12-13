@@ -5,6 +5,7 @@ import { PerfDomHarness } from './scene/perfMonitor';
 import { selectPrimaryPlayerIndex, useGameStore } from './store/useGameStore';
 import { ActionDock } from './ui/ActionDock';
 import { CelebrationOverlay } from './ui/CelebrationOverlay';
+import { YourTurnCueOverlay } from './ui/TurnCueOverlay';
 import {
   LocalHandoffModal,
   PortraitOrientationHint,
@@ -31,6 +32,7 @@ export function App() {
       <BoardScene />
       <TopBar primaryPlayerIndex={primaryPlayerIndex} />
       <CelebrationOverlay />
+      <YourTurnCueOverlay />
       <ToastBanner />
       <ActionDock />
       <PlayerDock primaryPlayerIndex={primaryPlayerIndex} />

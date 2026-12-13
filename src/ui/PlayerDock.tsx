@@ -137,12 +137,18 @@ function buildPrestigeTickPaths(winningPoints: number): string[] {
 }
 
 /** Chamfered Renaissance ebony & hammered-brass plinth backdrop (kept behind content so protruding crest & lifted cards never clip) */
-function StageArchitecturalFrame({ active }: { active: boolean }) {
+function StageArchitecturalFrame({
+  active,
+  turnCueSeq,
+}: {
+  active: boolean;
+  turnCueSeq: number;
+}) {
   const railColor = active
-    ? 'rgba(214, 184, 115, 0.78)'
-    : 'rgba(184, 152, 92, 0.38)';
+    ? 'rgba(234, 200, 122, 0.92)'
+    : 'rgba(184, 152, 92, 0.36)';
   const innerFiligree = active
-    ? 'rgba(214, 184, 115, 0.28)'
+    ? 'rgba(234, 200, 122, 0.38)'
     : 'rgba(184, 152, 92, 0.14)';
 
   return (
@@ -152,6 +158,17 @@ function StageArchitecturalFrame({ active }: { active: boolean }) {
         active ? 'hud-stage-shadow-active' : 'hud-stage-shadow'
       }`}
     >
+      {/* Calm breathing 24k candlelight canopy along the top brass molding when it is your turn */}
+      {active && (
+        <div
+          className="absolute -top-[18px] left-[10%] right-[10%] h-[22px] hud-turn-ambient-halo"
+          style={{
+            background:
+              'radial-gradient(ellipse 68% 100% at 50% 100%, rgba(246, 214, 128, 0.44) 0%, rgba(226, 184, 92, 0.14) 54%, transparent 82%)',
+          }}
+        />
+      )}
+
       {/* Chamfered ebony-velvet plinth body + compositor-only active turn glow crossfade */}
       <div className="absolute inset-0 hud-stage-plinth" />
       <div
@@ -160,12 +177,94 @@ function StageArchitecturalFrame({ active }: { active: boolean }) {
         }`}
       />
 
+      {/* One-shot diagonal gilded sheen sweep + exact chamfered 24k rim flash */}
+      {active && turnCueSeq > 0 && (
+        <>
+          <div
+            key={`stage-turn-sheen-${turnCueSeq}`}
+            className="absolute inset-0 overflow-hidden"
+            style={{
+              clipPath:
+                'polygon(18px 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 0 100%, 0 18px)',
+            }}
+          >
+            <div className="hud-turn-sheen-sweep" />
+          </div>
+
+          <div
+            key={`stage-turn-chamfer-flash-${turnCueSeq}`}
+            className="absolute inset-0 hud-turn-chamfer-flash"
+          >
+            <div
+              className="absolute inset-0"
+              style={{
+                clipPath:
+                  'polygon(18px 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 0 100%, 0 18px)',
+                background:
+                  'linear-gradient(180deg, rgba(255, 240, 190, 0.28) 0%, rgba(242, 202, 108, 0.08) 58%, transparent 100%)',
+              }}
+            />
+            <div
+              className="absolute top-0 left-[18px] right-[18px] h-[2.5px]"
+              style={{
+                background:
+                  'linear-gradient(90deg, rgba(250,224,142,0.85) 0%, #fff6d4 50%, rgba(250,224,142,0.85) 100%)',
+              }}
+            />
+            <div
+              className="absolute left-0 top-[18px] bottom-0 w-[2px]"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(255,240,188,0.92) 0%, rgba(240,198,104,0.22) 100%)',
+              }}
+            />
+            <div
+              className="absolute right-0 top-[18px] bottom-0 w-[2px]"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(255,240,188,0.92) 0%, rgba(240,198,104,0.22) 100%)',
+              }}
+            />
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 22 22"
+              fill="none"
+              className="absolute top-0 left-0"
+            >
+              <path
+                d="M 0.75 18.2 L 18.2 0.75"
+                stroke="#fff2c4"
+                strokeWidth="2.4"
+                strokeLinecap="square"
+              />
+            </svg>
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 22 22"
+              fill="none"
+              className="absolute top-0 right-0 -scale-x-100"
+            >
+              <path
+                d="M 0.75 18.2 L 18.2 0.75"
+                stroke="#fff2c4"
+                strokeWidth="2.4"
+                strokeLinecap="square"
+              />
+            </svg>
+          </div>
+        </>
+      )}
+
       {/* Top hammered antique-brass molding + recessed hairline */}
       <div
-        className="absolute top-0 left-[18px] right-[18px] h-[1.5px] hud-stage-ornament"
+        className={`absolute top-0 left-[18px] right-[18px] hud-stage-ornament ${
+          active ? 'h-[2px]' : 'h-[1.5px]'
+        }`}
         style={{
           background: active
-            ? 'linear-gradient(90deg, rgba(184,152,92,0.52) 0%, #d6b873 24%, #ead5a0 50%, #d6b873 76%, rgba(184,152,92,0.52) 100%)'
+            ? 'linear-gradient(90deg, rgba(206,168,94,0.62) 0%, #e4c376 22%, #fff0c0 50%, #e4c376 78%, rgba(206,168,94,0.62) 100%)'
             : 'linear-gradient(90deg, rgba(184,152,92,0.24) 0%, rgba(200,164,93,0.44) 50%, rgba(184,152,92,0.24) 100%)',
         }}
       />
@@ -244,25 +343,25 @@ function StageArchitecturalFrame({ active }: { active: boolean }) {
       {/* Center top brass clasp ornament with active jewel glint */}
       <div className="absolute -top-[4px] left-1/2 -translate-x-1/2 flex items-center gap-1">
         <span
-          className="w-5 h-[1.5px] rounded-full hud-stage-ornament"
+          className="w-6 h-[1.5px] rounded-full hud-stage-ornament"
           style={{
             background: active
-              ? 'linear-gradient(90deg, transparent, #d6b873)'
+              ? 'linear-gradient(90deg, transparent, #f0d284)'
               : 'linear-gradient(90deg, transparent, rgba(184,152,92,0.36))',
           }}
         />
         <span
-          className={`w-[7px] h-[7px] rotate-45 border hud-stage-ornament ${
+          className={`w-[7.5px] h-[7.5px] rotate-45 border hud-stage-ornament ${
             active
-              ? 'bg-[#e5c983] border-[#261a08] shadow-[0_0_9px_rgba(226,197,122,0.68)]'
+              ? 'bg-[#fff0bf] border-[#261a08] shadow-[0_0_12px_rgba(248,218,132,0.88)]'
               : 'bg-[#261f17] border-[#b8985c]/50'
           }`}
         />
         <span
-          className="w-5 h-[1.5px] rounded-full hud-stage-ornament"
+          className="w-6 h-[1.5px] rounded-full hud-stage-ornament"
           style={{
             background: active
-              ? 'linear-gradient(90deg, #d6b873, transparent)'
+              ? 'linear-gradient(90deg, #f0d284, transparent)'
               : 'linear-gradient(90deg, rgba(184,152,92,0.36), transparent)',
           }}
         />
@@ -968,12 +1067,35 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
   );
   const inspected = useGameStore((s) => s.inspected);
   const inspectTarget = useGameStore((s) => s.inspectTarget);
+  const turnCueSeq = useGameStore((s) => s.turnCueSeq);
   const canLocalAct = useGameStore(selectCanLocalHumanAct);
 
   const player = game.players[primaryPlayerIndex];
   const activePlayer = game.players[game.currentPlayerIndex];
   const isMyTurn =
     game.currentPlayerIndex === primaryPlayerIndex && canLocalAct;
+  const turnBadge = isMyTurn
+    ? game.phase === 'DISCARD_TOKENS'
+      ? {
+          label: '弃置筹码',
+          className:
+            'bg-[#4a1d24]/92 border-[#e48c98]/68 text-[#ffd7dc] shadow-[0_0_10px_rgba(228,140,152,0.28)]',
+          dotClass: 'bg-[#f49ca8]',
+        }
+      : game.phase === 'CHOOSE_NOBLE'
+        ? {
+            label: '选择贵族',
+            className:
+              'bg-[#423012]/94 border-[#f8de8f]/82 text-[#fff4ce] shadow-[0_0_12px_rgba(248,222,143,0.34)]',
+            dotClass: 'bg-[#fff2be]',
+          }
+        : {
+            label: '你的回合',
+            className:
+              'bg-gradient-to-b from-[#453315]/95 to-[#2c1f0c]/95 border-[#ecc974]/75 text-[#fce9b5] shadow-[0_0_10px_rgba(236,201,116,0.26)]',
+            dotClass: 'bg-[#ffe9a6]',
+          }
+    : null;
   const hideReservesForHandoff = pendingHandoffPlayerIndex !== null;
   const myLatencyMs =
     connectionMode === 'remote'
@@ -999,10 +1121,10 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
       <div
         data-player-seat={player.id}
         data-seat-edge="bottom"
-        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[960px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
+        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[1000px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
       >
         {/* Sculpted chamfered dark-ebony & hammered-brass architectural stage */}
-        <StageArchitecturalFrame active={isMyTurn} />
+        <StageArchitecturalFrame active={isMyTurn} turnCueSeq={turnCueSeq} />
 
         {/* Expanding 24k coronation flash + floating arrival badge on bottom dock */}
         {latestNobleImpact && (
@@ -1041,18 +1163,29 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
             size={44}
           />
 
-          <div className="flex flex-col justify-center min-w-[74px] max-w-[126px]">
-            {/* Player serif identity + active breathing golden jewel pip (or quiet dimmed active opponent name) */}
+          <div className="flex flex-col justify-center min-w-[74px] max-w-[172px]">
+            {/* Player serif identity + active antique-gold turn cartouche (or quiet dimmed active opponent name) */}
             <div className="flex items-center gap-1.5 leading-none">
               <span
                 className={`font-display text-[15px] font-bold tracking-wide truncate transition-[color] duration-150 ${
-                  isMyTurn ? 'text-[#f8f0dc]' : 'text-[#b5ac9a]'
+                  isMyTurn ? 'text-[#fbf3de]' : 'text-[#b5ac9a]'
                 }`}
               >
                 {player.name}
               </span>
 
-              {!isMyTurn && game.phase !== 'GAME_OVER' && activePlayer.id !== player.id ? (
+              {turnBadge ? (
+                <span
+                  data-turn-badge="active"
+                  className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2.5px] rounded-[4px] border text-[10px] font-bold tracking-[0.06em] leading-none ${turnBadge.className}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`w-[4.5px] h-[4.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${turnBadge.dotClass}`}
+                  />
+                  {turnBadge.label}
+                </span>
+              ) : !isMyTurn && game.phase !== 'GAME_OVER' && activePlayer.id !== player.id ? (
                 <span
                   title={activePlayer.name}
                   className="inline-flex items-center gap-1 text-[11px] text-[#8d8372] truncate max-w-[74px]"

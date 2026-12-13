@@ -614,8 +614,8 @@ html[data-gpu-tier="balanced"] .hud-wing-shadow-right-active {
 
 .hud-stage-shadow-active {
   filter:
-    drop-shadow(0 -12px 32px rgba(0, 0, 0, 0.82))
-    drop-shadow(0 -3px 14px rgba(228, 197, 126, 0.16));
+    drop-shadow(0 -12px 32px rgba(0, 0, 0, 0.84))
+    drop-shadow(0 -4px 22px rgba(242, 206, 118, 0.34));
 }
 
 .hud-stage-plinth {
@@ -658,26 +658,26 @@ html[data-gpu-tier="balanced"] .hud-wing-shadow-right-active {
   );
   background:
     radial-gradient(
-      ellipse 64% 90% at 50% -15%,
-      rgba(214, 184, 115, 0.16) 0%,
-      rgba(162, 126, 62, 0.05) 45%,
-      transparent 75%
+      ellipse 72% 96% at 50% -18%,
+      rgba(244, 210, 122, 0.28) 0%,
+      rgba(186, 144, 62, 0.1) 46%,
+      transparent 78%
     ),
     radial-gradient(
-      ellipse 26% 120% at 6% 0%,
-      rgba(226, 197, 122, 0.13) 0%,
+      ellipse 30% 120% at 8% 0%,
+      rgba(240, 206, 120, 0.2) 0%,
       transparent 72%
     ),
     repeating-linear-gradient(
       135deg,
-      rgba(214, 184, 115, 0.02) 0px,
-      rgba(214, 184, 115, 0.02) 1px,
+      rgba(214, 184, 115, 0.026) 0px,
+      rgba(214, 184, 115, 0.026) 1px,
       transparent 1px,
       transparent 7px
     ),
-    linear-gradient(180deg, #241d15 0%, #17120e 54%, #0e0b09 100%);
+    linear-gradient(180deg, #2b2116 0%, #1a140e 54%, #0f0c09 100%);
   box-shadow:
-    inset 0 2px 0 rgba(238, 216, 160, 0.24),
+    inset 0 2px 0 rgba(255, 240, 194, 0.42),
     inset 0 -10px 24px rgba(0, 0, 0, 0.62);
   transition-property: opacity;
   transition-duration: 220ms;
@@ -1431,6 +1431,167 @@ html[data-gpu-tier="balanced"] .hud-wing-shadow-right-active {
 
 .hud-popover-enter {
   animation: hudPopoverEnter 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ============================================================================
+   Your-Turn Arrival & Active Rim Lighting Cues (Compositor-Only)
+   ============================================================================ */
+
+@keyframes hudTurnAmbientBreath {
+  0%,
+  100% {
+    opacity: 0.46;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.hud-turn-ambient-halo {
+  animation: hudTurnAmbientBreath 3.2s ease-in-out infinite;
+}
+
+@keyframes hudTurnRimWash {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  18% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  55% {
+    opacity: 0.72;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.hud-turn-rim-wash {
+  animation: hudTurnRimWash 1450ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes hudTurnDockFlash {
+  0% {
+    opacity: 0;
+    transform: scale(0.985);
+    box-shadow:
+      0 0 0 0 rgba(248, 218, 134, 0.9),
+      inset 0 1px 0 rgba(255, 248, 224, 0.75);
+  }
+  20% {
+    opacity: 1;
+    transform: scale(1.008);
+    box-shadow:
+      0 0 34px 6px rgba(246, 212, 118, 0.65),
+      inset 0 0 28px rgba(246, 212, 118, 0.28);
+  }
+  68% {
+    opacity: 0.56;
+    transform: scale(1);
+    box-shadow:
+      0 0 20px 2px rgba(238, 198, 102, 0.32),
+      inset 0 0 10px rgba(238, 198, 102, 0.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1);
+    box-shadow:
+      0 0 0 0 rgba(246, 212, 118, 0),
+      inset 0 0 0 rgba(246, 212, 118, 0);
+  }
+}
+
+.hud-turn-dock-flash {
+  animation: hudTurnDockFlash 1250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes hudTurnChamferFlash {
+  0% {
+    opacity: 0;
+    transform: scale(0.99);
+  }
+  18% {
+    opacity: 1;
+    transform: scale(1.006);
+  }
+  66% {
+    opacity: 0.54;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.hud-turn-chamfer-flash {
+  filter:
+    drop-shadow(0 -4px 20px rgba(248, 214, 122, 0.78))
+    drop-shadow(0 0 10px rgba(255, 238, 184, 0.62));
+  animation: hudTurnChamferFlash 1250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes hudTurnSheenSweep {
+  0% {
+    transform: translateX(-140%) skewX(-24deg);
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.85;
+  }
+  70% {
+    opacity: 0.62;
+  }
+  100% {
+    transform: translateX(340%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+.hud-turn-sheen-sweep {
+  position: absolute;
+  inset: -10px auto -10px 0;
+  width: 32%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 242, 196, 0.12) 32%,
+    rgba(255, 249, 226, 0.42) 50%,
+    rgba(255, 238, 186, 0.12) 68%,
+    transparent 100%
+  );
+  animation: hudTurnSheenSweep 1050ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+@keyframes hudTurnBannerPop {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.94);
+  }
+  16% {
+    opacity: 1;
+    transform: translateY(0) scale(1.02);
+  }
+  28% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.97);
+  }
+}
+
+.hud-turn-banner-pop {
+  animation: hudTurnBannerPop 1650ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

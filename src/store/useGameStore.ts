@@ -569,6 +569,7 @@ export interface GameStoreState {
   onlineStatus: OnlineStatus;
   onlineError: string | null;
   room: RoomSnapshot | null;
+  localPlayerId: string | null;
   localSeatIndex: number | null;
   localRttMs: number | null;
   roomLatencies: Record<string, number | null>;
@@ -854,14 +855,26 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       clearHandoffTimer();
       clearTurnCueSoundTimer();
       soundEngine.playCardTap();
+      const myPlayerId =
+        cur.localPlayerId ??
+        (cur.room && cur.localSeatIndex !== null
+          ? cur.room.seats[cur.localSeatIndex]?.playerId ?? null
+          : null);
+      const matchedSeatIdx = myPlayerId
+        ? nextState.players.findIndex((p) => p.id === myPlayerId)
+        : -1;
+      const resolvedSeatIndex =
+        matchedSeatIdx >= 0 ? matchedSeatIdx : cur.localSeatIndex;
       const startsAsMyTurn =
-        cur.localSeatIndex !== null &&
-        nextState.currentPlayerIndex === cur.localSeatIndex &&
-        nextState.players[cur.localSeatIndex]?.type === 'human';
+        resolvedSeatIndex !== null &&
+        resolvedSeatIndex >= 0 &&
+        nextState.currentPlayerIndex === resolvedSeatIndex &&
+        nextState.players[resolvedSeatIndex]?.type === 'human';
       const hiddenNow = isDocumentHidden();
       const now = performance.now();
       set({
         game: nextState,
+        localSeatIndex: resolvedSeatIndex,
         onlineStatus: 'playing',
         onlineError: null,
         pendingHandoffPlayerIndex: null,
@@ -879,8 +892,19 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         pendingTurnCueReveal: startsAsMyTurn && hiddenNow,
         showSetupModal: false,
       });
+      const firstPlayer = nextState.players[0];
       if (startsAsMyTurn) {
+        get().showToast('席位已随机打乱，你抽中先手（第 1 位行动）！', 'gold');
         scheduleYourTurnSound(260, nextState.seq);
+      } else if (
+        resolvedSeatIndex !== null &&
+        resolvedSeatIndex >= 0 &&
+        firstPlayer
+      ) {
+        get().showToast(
+          `席位已随机打乱：${firstPlayer.name} 先手，你是第 ${resolvedSeatIndex + 1} 位行动`,
+          'info',
+        );
       }
       return;
     }
@@ -1205,6 +1229,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           onlineStatus: isPlaying ? 'playing' : 'lobby',
           onlineError: null,
           room,
+          localPlayerId: mySeat?.playerId ?? prev.localPlayerId,
           localSeatIndex: seatIndex,
           roomLatencies: { ...prev.roomLatencies, ...seatLatencies },
           voicePeerStates: voiceStates,
@@ -1225,14 +1250,27 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         }
         const voiceStates = extractVoiceStates(room);
         voiceEngine.syncPeersWithRoster(voiceStates);
-        set((prev) => ({
-          room,
-          roomLatencies: { ...prev.roomLatencies, ...seatLatencies },
-          voicePeerStates: voiceStates,
-          onlineStatus: room.status === 'playing' ? 'playing' : 'lobby',
-          showSetupModal:
-            room.status === 'playing' ? false : prev.showSetupModal,
-        }));
+        set((prev) => {
+          const myPlayerId =
+            prev.localPlayerId ??
+            (prev.room && prev.localSeatIndex !== null
+              ? prev.room.seats[prev.localSeatIndex]?.playerId ?? null
+              : null);
+          const matchedSeatIndex = myPlayerId
+            ? room.seats.findIndex((s) => s.playerId === myPlayerId)
+            : -1;
+          return {
+            room,
+            localPlayerId: myPlayerId,
+            localSeatIndex:
+              matchedSeatIndex >= 0 ? matchedSeatIndex : prev.localSeatIndex,
+            roomLatencies: { ...prev.roomLatencies, ...seatLatencies },
+            voicePeerStates: voiceStates,
+            onlineStatus: room.status === 'playing' ? 'playing' : 'lobby',
+            showSetupModal:
+              room.status === 'playing' ? false : prev.showSetupModal,
+          };
+        });
       },
       onVoiceRoster: (states) => {
         voiceEngine.syncPeersWithRoster(states);
@@ -1299,6 +1337,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           connectionMode: 'local',
           onlineStatus: 'idle',
           room: null,
+          localPlayerId: null,
           localSeatIndex: null,
           localRttMs: null,
           roomLatencies: {},
@@ -1325,6 +1364,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
             onlineStatus: 'idle',
             onlineError: null,
             room: null,
+            localPlayerId: null,
             localSeatIndex: null,
             localRttMs: null,
             roomLatencies: {},
@@ -1395,6 +1435,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     onlineStatus: 'idle',
     onlineError: null,
     room: null,
+    localPlayerId: null,
     localSeatIndex: null,
     localRttMs: null,
     roomLatencies: {},
@@ -1463,6 +1504,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         onlineStatus: 'idle',
         onlineError: null,
         room: null,
+        localPlayerId: null,
         localSeatIndex: null,
         localRttMs: null,
         roomLatencies: {},
@@ -1608,6 +1650,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         onlineStatus: 'idle',
         onlineError: null,
         room: null,
+        localPlayerId: null,
         localSeatIndex: null,
         localRttMs: null,
         roomLatencies: {},

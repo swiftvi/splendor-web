@@ -98,54 +98,65 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     });
     expect(host.last('ROOM_UPDATE')?.room.seats[1].name).toBe('威尼斯小乙');
 
-    // Host starts match -> both receive initial GAME_STATE with winningPoints = 10
+    // Host starts match -> seats are shuffled and both receive matching ROOM_UPDATE + GAME_STATE
     manager.handleMessage(host.conn, { type: 'START_GAME' });
+    const roomAfterStart = host.last('ROOM_UPDATE')!.room;
     let hostState = host.last('GAME_STATE')!.game;
     let guestState = guest.last('GAME_STATE')!.game;
     expect(hostState.winningPoints).toBe(10);
     expect(guestState.winningPoints).toBe(10);
     expect(hostState.seq).toBe(0);
+    expect(roomAfterStart.seats.map((s) => s.playerId)).toEqual(
+      hostState.players.map((p) => p.id),
+    );
 
-    // Out-of-turn action by guest is rejected authoritatively
-    manager.handleMessage(guest.conn, {
+    // Identify whoever randomly drew Seat 0 (first actor) vs Seat 1 (second actor)
+    const hostIsFirst = hostState.players[0].id === 'p1';
+    const firstClient = hostIsFirst ? host : guest;
+    const secondClient = hostIsFirst ? guest : host;
+    let firstState = hostIsFirst ? hostState : guestState;
+    let secondState = hostIsFirst ? guestState : hostState;
+
+    // Out-of-turn action by Seat 1 is rejected authoritatively
+    manager.handleMessage(secondClient.conn, {
       type: 'DISPATCH_ACTION',
       action: { type: 'TAKE_TOKENS', tokens: { white: 1, blue: 1, green: 1 } },
     });
-    expect(guest.last('ERROR')?.message).toContain('尚未轮到');
+    expect(secondClient.last('ERROR')?.message).toContain('尚未轮到');
 
-    // Host dispatches Turn 1 -> host gets compact ACTION_ACK, guest gets compact ACTION_APPLIED
-    const hostAction = {
+    // Seat 0 dispatches Turn 1 -> Seat 0 gets compact ACTION_ACK, Seat 1 gets compact ACTION_APPLIED
+    const firstAction = {
       type: 'TAKE_TOKENS' as const,
       tokens: { white: 1, blue: 1, green: 1 },
     };
-    hostState = applyAction(hostState, hostAction); // optimistic local apply
-    manager.handleMessage(host.conn, {
+    firstState = applyAction(firstState, firstAction); // optimistic local apply
+    manager.handleMessage(firstClient.conn, {
       type: 'DISPATCH_ACTION',
-      action: hostAction,
+      action: firstAction,
       expectedSeq: 0,
     });
 
-    const hostAck = host.last('ACTION_ACK');
-    expect(hostAck).toBeDefined();
-    expect(hostAck!.seq).toBe(1);
-    expect(hostAck!.hash).toBe(computeGameStateHash(hostState));
+    const firstAck = firstClient.last('ACTION_ACK');
+    expect(firstAck).toBeDefined();
+    expect(firstAck!.seq).toBe(1);
+    expect(firstAck!.hash).toBe(computeGameStateHash(firstState));
 
-    const guestDelta = guest.last('ACTION_APPLIED');
-    expect(guestDelta).toBeDefined();
-    expect(guestDelta!.prevSeq).toBe(0);
-    expect(guestDelta!.seq).toBe(1);
-    guestState = applyAction(guestState, guestDelta!.action);
-    expect(computeGameStateHash(guestState)).toBe(guestDelta!.hash);
-    expect(guestState.currentPlayerIndex).toBe(1);
-    expect(guestState.players[0].tokens.white).toBe(1);
+    const secondDelta = secondClient.last('ACTION_APPLIED');
+    expect(secondDelta).toBeDefined();
+    expect(secondDelta!.prevSeq).toBe(0);
+    expect(secondDelta!.seq).toBe(1);
+    secondState = applyAction(secondState, secondDelta!.action);
+    expect(computeGameStateHash(secondState)).toBe(secondDelta!.hash);
+    expect(secondState.currentPlayerIndex).toBe(1);
+    expect(secondState.players[0].tokens.white).toBe(1);
 
     // Verify wire payload size reduction (~95x smaller delta, ~280x smaller ACK than full GameState)
     const fullBytes = Buffer.byteLength(
-      JSON.stringify({ type: 'GAME_STATE', game: guestState }),
+      JSON.stringify({ type: 'GAME_STATE', game: secondState }),
       'utf8',
     );
-    const deltaBytes = Buffer.byteLength(JSON.stringify(guestDelta), 'utf8');
-    const ackBytes = Buffer.byteLength(JSON.stringify(hostAck), 'utf8');
+    const deltaBytes = Buffer.byteLength(JSON.stringify(secondDelta), 'utf8');
+    const ackBytes = Buffer.byteLength(JSON.stringify(firstAck), 'utf8');
     expect(fullBytes / deltaBytes).toBeGreaterThan(80);
     expect(fullBytes / ackBytes).toBeGreaterThan(200);
 
@@ -217,6 +228,9 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     manager.handleMessage(guest.conn, { type: 'JOIN_ROOM', roomCode, name: 'B' });
     const guestToken = guest.last('ROOM_JOINED')!.seatToken;
     manager.handleMessage(host.conn, { type: 'START_GAME' });
+    const startedSeats = host.last('ROOM_UPDATE')!.room.seats;
+    const guestShuffledIdx = startedSeats.findIndex((s) => s.playerId === 'p2');
+    expect(guestShuffledIdx).toBeGreaterThanOrEqual(0);
 
     manager.handleMessage(stranger.conn, {
       type: 'JOIN_ROOM',
@@ -226,7 +240,9 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     expect(stranger.last('ERROR')?.message).toContain('已开始');
 
     manager.handleDisconnect(guest.conn);
-    expect(host.last('ROOM_UPDATE')?.room.seats[1].connected).toBe(false);
+    expect(host.last('ROOM_UPDATE')?.room.seats[guestShuffledIdx].connected).toBe(
+      false,
+    );
 
     const guestReconnected = createMockClient('c2-re');
     manager.handleMessage(guestReconnected.conn, {
@@ -237,9 +253,11 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     });
     const rejoined = guestReconnected.last('ROOM_JOINED');
     expect(rejoined).toBeDefined();
-    expect(rejoined!.seatIndex).toBe(1);
+    expect(rejoined!.seatIndex).toBe(guestShuffledIdx);
     expect(rejoined!.game).not.toBeNull();
-    expect(host.last('ROOM_UPDATE')?.room.seats[1].connected).toBe(true);
+    expect(host.last('ROOM_UPDATE')?.room.seats[guestShuffledIdx].connected).toBe(
+      true,
+    );
 
     manager.dispose();
   });
@@ -254,28 +272,52 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
       manager.handleMessage(host.conn, { type: 'ADD_AI' });
       manager.handleMessage(host.conn, { type: 'START_GAME' });
       let clientState = host.last('GAME_STATE')!.game;
+      const aiStartsFirst = clientState.players[0].type === 'ai';
 
-      const firstMove = {
+      const humanMove = {
         type: 'TAKE_TOKENS' as const,
         tokens: { white: 1, blue: 1, green: 1 },
       };
-      clientState = applyAction(clientState, firstMove);
-      manager.handleMessage(host.conn, {
-        type: 'DISPATCH_ACTION',
-        action: firstMove,
-        expectedSeq: 0,
-      });
-      expect(host.last('ACTION_ACK')?.seq).toBe(1);
 
-      vi.advanceTimersByTime(60);
-      const aiDelta = host.last('ACTION_APPLIED');
-      expect(aiDelta).toBeDefined();
-      expect(aiDelta!.prevSeq).toBe(1);
-      expect(aiDelta!.seq).toBe(2);
-      clientState = applyAction(clientState, aiDelta!.action);
-      expect(computeGameStateHash(clientState)).toBe(aiDelta!.hash);
-      expect(clientState.currentPlayerIndex).toBe(0);
-      expect(clientState.round).toBe(2);
+      if (aiStartsFirst) {
+        // AI randomly drew Seat 0 -> server automatically plays AI's Turn 1 first
+        vi.advanceTimersByTime(60);
+        const aiDelta = host.last('ACTION_APPLIED');
+        expect(aiDelta).toBeDefined();
+        expect(aiDelta!.prevSeq).toBe(0);
+        expect(aiDelta!.seq).toBe(1);
+        clientState = applyAction(clientState, aiDelta!.action);
+        expect(computeGameStateHash(clientState)).toBe(aiDelta!.hash);
+        expect(clientState.currentPlayerIndex).toBe(1);
+
+        // Now Human (Seat 1) acts -> completes Round 1 & advances to Round 2
+        clientState = applyAction(clientState, humanMove);
+        manager.handleMessage(host.conn, {
+          type: 'DISPATCH_ACTION',
+          action: humanMove,
+          expectedSeq: 1,
+        });
+        expect(host.last('ACTION_ACK')?.seq).toBe(2);
+        expect(clientState.round).toBe(2);
+      } else {
+        clientState = applyAction(clientState, humanMove);
+        manager.handleMessage(host.conn, {
+          type: 'DISPATCH_ACTION',
+          action: humanMove,
+          expectedSeq: 0,
+        });
+        expect(host.last('ACTION_ACK')?.seq).toBe(1);
+
+        vi.advanceTimersByTime(60);
+        const aiDelta = host.last('ACTION_APPLIED');
+        expect(aiDelta).toBeDefined();
+        expect(aiDelta!.prevSeq).toBe(1);
+        expect(aiDelta!.seq).toBe(2);
+        clientState = applyAction(clientState, aiDelta!.action);
+        expect(computeGameStateHash(clientState)).toBe(aiDelta!.hash);
+        expect(clientState.currentPlayerIndex).toBe(0);
+        expect(clientState.round).toBe(2);
+      }
 
       manager.dispose();
     } finally {
@@ -338,18 +380,22 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
       expect(s1.game.winningPoints).toBe(10);
       expect(s2.game.winningPoints).toBe(10);
 
-      // Measure real end-to-end wire delta delivery from P1 dispatch -> P2 receive
+      // Measure real end-to-end wire delta delivery from whichever seat drew first -> second seat
+      const p1IsFirst = s1.game.players[0].id === 'p1';
+      const firstWs = p1IsFirst ? ws1 : ws2;
+      const secondWs = p1IsFirst ? ws2 : ws1;
+
       const t0 = performance.now();
-      const p1LocalApplyStart = performance.now();
+      const localApplyStart = performance.now();
       const predicted = applyAction(s1.game, {
         type: 'TAKE_TOKENS',
         tokens: { white: 1, blue: 1, green: 1 },
       });
-      const optimisticMs = performance.now() - p1LocalApplyStart;
+      const optimisticMs = performance.now() - localApplyStart;
 
-      const ackP = waitMsg(ws1, 'ACTION_ACK');
-      const deltaP = waitMsg(ws2, 'ACTION_APPLIED');
-      ws1.send(
+      const ackP = waitMsg(firstWs, 'ACTION_ACK');
+      const deltaP = waitMsg(secondWs, 'ACTION_APPLIED');
+      firstWs.send(
         JSON.stringify({
           type: 'DISPATCH_ACTION',
           action: { type: 'TAKE_TOKENS', tokens: { white: 1, blue: 1, green: 1 } },
@@ -591,5 +637,137 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
       ws2.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('fairly shuffles all player seats with CSPRNG on START_GAME and REMATCH without join-order bias', () => {
+    const manager = new RoomManager({ aiDelayMs: 10 });
+    const clients = [
+      createMockClient('c1'),
+      createMockClient('c2'),
+      createMockClient('c3'),
+      createMockClient('c4'),
+    ];
+
+    manager.handleMessage(clients[0].conn, { type: 'CREATE_ROOM', name: '房主一' });
+    const roomCode = clients[0].last('ROOM_JOINED')!.room.roomCode;
+    manager.handleMessage(clients[1].conn, { type: 'JOIN_ROOM', roomCode, name: '访客二' });
+    manager.handleMessage(clients[2].conn, { type: 'JOIN_ROOM', roomCode, name: '访客三' });
+    manager.handleMessage(clients[3].conn, { type: 'JOIN_ROOM', roomCode, name: '访客四' });
+
+    const playerIds = ['p1', 'p2', 'p3', 'p4'];
+    const seatCounts: Record<string, number[]> = {
+      p1: [0, 0, 0, 0],
+      p2: [0, 0, 0, 0],
+      p3: [0, 0, 0, 0],
+      p4: [0, 0, 0, 0],
+    };
+    const seenOrders = new Set<string>();
+    const TRIALS = 400;
+
+    manager.handleMessage(clients[0].conn, { type: 'START_GAME' });
+    for (let t = 0; t < TRIALS; t++) {
+      if (t > 0) {
+        manager.handleMessage(clients[0].conn, { type: 'REMATCH' });
+      }
+      const roomSnap = clients[0].last('ROOM_UPDATE')!.room;
+      const gameSnap = clients[0].last('GAME_STATE')!.game;
+      const ids = gameSnap.players.map((p) => p.id);
+      expect(roomSnap.seats.map((s) => s.playerId)).toEqual(ids);
+      expect(roomSnap.seats[roomSnap.hostSeatIndex].playerId).toBe('p1');
+      expect(roomSnap.seats[roomSnap.hostSeatIndex].isHost).toBe(true);
+
+      seenOrders.add(ids.join(','));
+      ids.forEach((id, idx) => {
+        seatCounts[id][idx] += 1;
+      });
+    }
+
+    // Out of 24 permutations across 400 CSPRNG draws, nearly all permutations must appear
+    expect(seenOrders.size).toBeGreaterThanOrEqual(20);
+    // Expected count per (player, seat) cell is 100; verify uniform fairness (no host-first bias)
+    for (const id of playerIds) {
+      for (let seat = 0; seat < 4; seat++) {
+        expect(seatCounts[id][seat]).toBeGreaterThan(55);
+        expect(seatCounts[id][seat]).toBeLessThan(145);
+      }
+    }
+
+    manager.dispose();
+  });
+
+  it('preserves host privileges, turn ownership, and seatToken reconnect when host is shuffled out of Seat 0', () => {
+    // Deterministic rng that forces Fisher-Yates on [p1, p2, p3] to move host (p1) out of Seat 0:
+    // i=2 -> j=0 swaps p1 & p3 -> [p3, p2, p1]; i=1 -> j=0 swaps p3 & p2 -> [p2, p3, p1]
+    const rngValues: number[] = [];
+    let rngCursor = 0;
+    const manager = new RoomManager({
+      aiDelayMs: 10,
+      rng: () => (rngCursor < rngValues.length ? rngValues[rngCursor++] : 0.1),
+    });
+    const host = createMockClient('h1');
+    const guestA = createMockClient('g2');
+    const guestB = createMockClient('g3');
+
+    manager.handleMessage(host.conn, { type: 'CREATE_ROOM', name: '房主' });
+    const roomCode = host.last('ROOM_JOINED')!.room.roomCode;
+    const hostToken = host.last('ROOM_JOINED')!.seatToken;
+    manager.handleMessage(guestA.conn, { type: 'JOIN_ROOM', roomCode, name: '甲' });
+    manager.handleMessage(guestB.conn, { type: 'JOIN_ROOM', roomCode, name: '乙' });
+
+    // Queue exact shuffle draws right before START_GAME: i=2 -> j=0, i=1 -> j=0 => [p2, p3, p1]
+    rngValues.length = 0;
+    rngCursor = 0;
+    rngValues.push(0.0, 0.0);
+    manager.handleMessage(host.conn, { type: 'START_GAME' });
+
+    const roomSnap = host.last('ROOM_UPDATE')!.room;
+    const gameSnap = host.last('GAME_STATE')!.game;
+    expect(gameSnap.players.map((p) => p.id)).toEqual(['p2', 'p3', 'p1']);
+    expect(roomSnap.hostSeatIndex).toBe(2);
+    expect(roomSnap.seats[2].isHost).toBe(true);
+    expect(roomSnap.seats[0].isHost).toBe(false);
+
+    // Host (now Seat 2) cannot act on Turn 0
+    manager.handleMessage(host.conn, {
+      type: 'DISPATCH_ACTION',
+      action: { type: 'TAKE_TOKENS', tokens: { white: 1, blue: 1, green: 1 } },
+    });
+    expect(host.last('ERROR')?.message).toContain('尚未轮到');
+
+    // guestA (now Seat 0) CAN act on Turn 0
+    manager.handleMessage(guestA.conn, {
+      type: 'DISPATCH_ACTION',
+      action: { type: 'TAKE_TOKENS', tokens: { white: 1, blue: 1, green: 1 } },
+      expectedSeq: 0,
+    });
+    expect(guestA.last('ACTION_ACK')?.seq).toBe(1);
+    expect(host.last('ACTION_APPLIED')?.seq).toBe(1);
+
+    // guestA (Seat 0) is NOT host -> cannot trigger REMATCH
+    manager.handleMessage(guestA.conn, { type: 'REMATCH' });
+    expect(guestA.last('ERROR')?.message).toContain('房主');
+
+    // Host disconnects and reconnects -> gets their shuffled seatIndex (2), not old join index (0)
+    manager.handleDisconnect(host.conn);
+    const hostReconnected = createMockClient('h1-re');
+    manager.handleMessage(hostReconnected.conn, {
+      type: 'JOIN_ROOM',
+      roomCode,
+      name: '房主',
+      seatToken: hostToken,
+    });
+    expect(hostReconnected.last('ROOM_JOINED')?.seatIndex).toBe(2);
+
+    // Reconnected host (Seat 2) CAN still trigger REMATCH and re-shuffle seats
+    rngValues.length = 0;
+    rngCursor = 0;
+    rngValues.push(0.5, 0.0); // [p2, p3, p1] -> i=2,j=1: [p2, p1, p3]; i=1,j=0: [p1, p2, p3]
+    manager.handleMessage(hostReconnected.conn, { type: 'REMATCH' });
+    const rematchGame = hostReconnected.last('GAME_STATE')!.game;
+    expect(rematchGame.seq).toBe(0);
+    expect(rematchGame.players.map((p) => p.id)).toEqual(['p1', 'p2', 'p3']);
+    expect(hostReconnected.last('ROOM_UPDATE')?.room.hostSeatIndex).toBe(0);
+
+    manager.dispose();
   });
 });

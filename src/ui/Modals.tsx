@@ -889,6 +889,17 @@ export function SetupModal() {
                       size={30}
                     />
                     <div className="flex-1 min-w-0 flex items-center gap-1.5">
+                      {room.status === 'playing' && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-[4px] border text-[10px] font-bold tabular-nums shrink-0 ${
+                            seat.seatIndex === 0
+                              ? 'bg-[#e2c57a]/22 border-[#ecc974]/55 text-[#fce9b5]'
+                              : 'bg-white/[0.04] border-[#e6d5b2]/[0.14] text-[#bdb29c]'
+                          }`}
+                        >
+                          {seat.seatIndex === 0 ? '先手' : `${seat.seatIndex + 1}号`}
+                        </span>
+                      )}
                       {isSelf && room.status === 'lobby' ? (
                         <div className="flex-1 min-w-0 max-w-[162px] h-7 pl-2 pr-0.5 rounded-[6px] bg-black/35 border border-[#e6d5b2]/[0.18] focus-within:border-[#d6b873] flex items-center gap-1">
                           <input
@@ -1004,6 +1015,17 @@ export function SetupModal() {
                 );
               })}
             </div>
+            {room.status === 'lobby' && (
+              <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#bdb29c]/80">
+                <Dices
+                  size={11.5}
+                  strokeWidth={1.8}
+                  absoluteStrokeWidth
+                  className="text-[#d6b873] shrink-0"
+                />
+                <span>开局时将自动随机打乱所有玩家席位与先后手顺序</span>
+              </p>
+            )}
           </div>
 
           {onlineError && (

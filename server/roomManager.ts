@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import {
   GameAction,
   GameState,
@@ -76,13 +77,13 @@ export class RoomManager {
   private connRoom = new Map<string, { roomCode: string; playerId: string }>();
   private aiDelayMs: number;
   private emptyRoomTtlMs: number;
-  private rng: () => number;
+  private customRng: (() => number) | null;
   private tokenSeq = 0;
 
   constructor(options: RoomManagerOptions = {}) {
     this.aiDelayMs = options.aiDelayMs ?? 850;
     this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? 10 * 60 * 1000;
-    this.rng = options.rng ?? Math.random;
+    this.customRng = options.rng ?? null;
   }
 
   getRoomCount(): number {
@@ -620,6 +621,8 @@ export class RoomManager {
 
   private launchRoomMatch(room: RoomRecord): void {
     this.clearAiTimer(room);
+    // Randomize every player's seat & turn order fairly on every match start and rematch
+    this.shuffleSeats(room.seats);
     const players: PlayerConfig[] = room.seats.map((s) => ({
       id: s.playerId,
       name: s.name,
@@ -634,6 +637,23 @@ export class RoomManager {
     this.broadcastRoomUpdate(room);
     this.broadcastGameState(room);
     this.scheduleAiIfNeeded(room);
+  }
+
+  /** Unbiased Fisher-Yates shuffle backed by hardware CSPRNG (`crypto.randomInt`) */
+  private shuffleSeats(seats: InternalSeat[]): void {
+    for (let i = seats.length - 1; i > 0; i--) {
+      const j = this.nextRandomInt(i + 1);
+      [seats[i], seats[j]] = [seats[j], seats[i]];
+    }
+  }
+
+  private nextRandomInt(bound: number): number {
+    if (bound <= 1) return 0;
+    if (this.customRng) {
+      const sample = this.customRng();
+      return Math.min(bound - 1, Math.max(0, Math.floor(sample * bound)));
+    }
+    return randomInt(0, bound);
   }
 
   private scheduleAiIfNeeded(room: RoomRecord): void {
@@ -847,7 +867,7 @@ export class RoomManager {
     for (let attempt = 0; attempt < 64; attempt++) {
       let code = '';
       for (let i = 0; i < 4; i++) {
-        const idx = Math.floor(this.rng() * ROOM_CODE_CHARS.length);
+        const idx = this.nextRandomInt(ROOM_CODE_CHARS.length);
         code += ROOM_CODE_CHARS[idx];
       }
       if (!this.rooms.has(code)) return code;
@@ -857,7 +877,7 @@ export class RoomManager {
 
   private generateSeatToken(): string {
     this.tokenSeq += 1;
-    const rand = Math.floor(this.rng() * 1e9).toString(36);
+    const rand = this.nextRandomInt(1_000_000_000).toString(36);
     return `st_${this.tokenSeq.toString(36)}_${rand}`;
   }
 }

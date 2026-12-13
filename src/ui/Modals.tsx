@@ -342,13 +342,17 @@ function TurnTimeSelector({
               {enabled ? `每回合 ${activeSec} 秒` : '不限时'}
             </span>
             <span
-              className={`relative w-9 h-5 rounded-full shrink-0 transition-colors ${
-                enabled ? 'bg-[#e2c57a]' : 'bg-white/[0.14]'
+              className={`inline-flex items-center w-9 h-5 p-0.5 rounded-full shrink-0 transition-colors duration-150 ${
+                enabled
+                  ? 'bg-[#e2c57a] shadow-[inset_0_0_0_1px_rgba(255,248,224,0.45)]'
+                  : 'bg-white/[0.12] shadow-[inset_0_0_0_1px_rgba(230,213,178,0.22)]'
               }`}
             >
               <span
-                className={`absolute top-0.5 w-4 h-4 rounded-full bg-[#171209] shadow transition-transform ${
-                  enabled ? 'translate-x-[18px]' : 'translate-x-0.5'
+                className={`block w-4 h-4 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.5)] transition-[transform,background-color] duration-150 ${
+                  enabled
+                    ? 'translate-x-4 bg-[#171209]'
+                    : 'translate-x-0 bg-[#d8ceb8]'
                 }`}
               />
             </span>
@@ -824,15 +828,17 @@ export function SetupModal() {
                 </p>
               </div>
               <span
-                className={`relative w-9 h-5 rounded-full shrink-0 transition-colors ${
+                className={`inline-flex items-center w-9 h-5 p-0.5 rounded-full shrink-0 transition-colors duration-150 ${
                   passHandoffDraft
-                    ? 'bg-[#e2c57a]'
-                    : 'bg-white/[0.14]'
+                    ? 'bg-[#e2c57a] shadow-[inset_0_0_0_1px_rgba(255,248,224,0.45)]'
+                    : 'bg-white/[0.12] shadow-[inset_0_0_0_1px_rgba(230,213,178,0.22)]'
                 }`}
               >
                 <span
-                  className={`absolute top-0.5 w-4 h-4 rounded-full bg-[#171209] shadow transition-transform ${
-                    passHandoffDraft ? 'translate-x-[18px]' : 'translate-x-0.5'
+                  className={`block w-4 h-4 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.5)] transition-[transform,background-color] duration-150 ${
+                    passHandoffDraft
+                      ? 'translate-x-4 bg-[#171209]'
+                      : 'translate-x-0 bg-[#d8ceb8]'
                   }`}
                 />
               </span>

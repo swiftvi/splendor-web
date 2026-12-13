@@ -5,6 +5,7 @@ import {
   Compass,
   Crown,
   Globe,
+  Home,
   RotateCcw,
   Wifi,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ import {
 } from './CelebrationOverlay';
 import { QualityControllerButton } from './QualityController';
 import { GemCutIcon, TABLETOP_CARD_ENAMEL, TabletopGemChip } from './GemBadge';
+import { OnlineUsersButton } from './OnlineUsersPopover';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 import { VoiceControllerButton } from './VoiceController';
@@ -367,6 +369,7 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
   );
   const setShowSetupModal = useGameStore((s) => s.setShowSetupModal);
   const setShowRulesModal = useGameStore((s) => s.setShowRulesModal);
+  const returnToMainHall = useGameStore((s) => s.returnToMainHall);
   const inspectPlayer = useGameStore((s) => s.inspectPlayer);
 
   const n = game.players.length;
@@ -441,7 +444,8 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
         </div>
 
         {/* Right: Ultra-slim icon pill */}
-        <div className="pointer-events-auto relative shrink-0">
+        <div className="pointer-events-auto relative shrink-0 flex items-center gap-1">
+          <OnlineUsersButton compact />
           <nav
             aria-label="桌面控制"
             className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
@@ -477,6 +481,14 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
               className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#e2c57a] cursor-pointer ${MOBILE_BTN_MOTION}`}
             >
               <RotateCcw size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
+            </button>
+            <button
+              type="button"
+              onClick={returnToMainHall}
+              aria-label="返回主厅"
+              className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
+            >
+              <Home size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
             </button>
           </nav>
         </div>
@@ -539,7 +551,8 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
           )}
         </div>
 
-        <div className="pointer-events-auto relative shrink-0">
+        <div className="pointer-events-auto relative shrink-0 flex items-center gap-1">
+          <OnlineUsersButton compact />
           <nav
             aria-label="桌面控制"
             className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
@@ -575,6 +588,14 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
               className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#e2c57a] cursor-pointer ${MOBILE_BTN_MOTION}`}
             >
               <RotateCcw size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
+            </button>
+            <button
+              type="button"
+              onClick={returnToMainHall}
+              aria-label="返回主厅"
+              className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
+            >
+              <Home size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
             </button>
           </nav>
         </div>

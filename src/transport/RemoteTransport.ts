@@ -15,6 +15,7 @@ import {
   TurnTimerSync,
   normalizeRoomCode,
 } from './multiplayerProtocol';
+import { wsGateway } from './WsGateway';
 
 export const ONLINE_SESSION_KEY = 'splendor-online-session-v1';
 
@@ -31,7 +32,7 @@ export interface RemoteLatencyMetrics {
   lastLocalActionMs: number | null;
   /** Last wire round-trip confirmation time from dispatch to server ACTION_ACK */
   lastServerAckMs: number | null;
-  /** Byte size of the last incoming move payload (~42B ACK or ~95B delta vs ~22KB full snapshot) */
+  /** Byte size of the last incoming move payload (~52B ACK or ~115B delta vs ~22KB full snapshot) */
   lastIncomingMoveBytes: number | null;
 }
 
@@ -79,7 +80,10 @@ export interface RemoteTransportCallbacks {
     game: GameState | null;
   }) => void;
   onRoomUpdate: (room: RoomSnapshot) => void;
-  onLatencyUpdate: (latencies: Record<string, number | null>, localRttMs: number | null) => void;
+  onLatencyUpdate: (
+    latencies: Record<string, number | null>,
+    localRttMs: number | null,
+  ) => void;
   onVoiceRoster?: (states: Record<string, SeatVoiceState>) => void;
   onVoiceFrame?: (packet: Uint8Array) => void;
   onTurnTimerSync?: (
@@ -92,18 +96,13 @@ export interface RemoteTransportCallbacks {
   onDisconnected?: () => void;
 }
 
-function defaultWsUrl(): string {
-  if (typeof window === 'undefined') return 'ws://localhost:5173/ws';
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws`;
-}
-
 /**
- * Ultra-low-latency WebSocket GameTransport:
+ * Ultra-low-latency WebSocket GameTransport layered over the shared persistent `wsGateway`:
  * - Synchronous ~0.08ms optimistic local action prediction (0ms network wait on your own moves)
- * - Compact ~95-byte `ACTION_APPLIED` delta sync & ~42-byte `ACTION_ACK` with FNV-1a verification
+ * - Compact deterministic delta sync & ACK with FNV-1a verification + skew-immune turn timer
  * - Automatic rollback / `REQUEST_SYNC` recovery on any mismatch or server rejection
- * - Live RTT measurement (immediate on connect + 2s heartbeat) shared across room seats
+ * - Live RTT measurement shared across room seats
+ * - Never closes the underlying presence socket on leaveRoom/dispose so user stays online!
  */
 export class RemoteTransport implements GameTransport {
   readonly mode = 'remote' as const;
@@ -116,19 +115,17 @@ export class RemoteTransport implements GameTransport {
   } | null = null;
   private listeners = new Set<GameStateListener>();
   private callbacks: RemoteTransportCallbacks;
-  private wsUrl: string;
-  private ws: WebSocket | null = null;
-  private outbox: ClientMessage[] = [];
   private disposed = false;
   private explicitLeave = false;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private initialPingTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconnectAttempts = 0;
   private activeSession: StoredOnlineSession | null = null;
   private roomTurnTimeLimitMs: number | null = null;
   private smoothedRttMs: number | null = null;
   private hasReportedInitialRtt = false;
+  private unsubJson: (() => void) | null = null;
+  private unsubBinary: (() => void) | null = null;
+  private unsubState: (() => void) | null = null;
   private metrics: RemoteLatencyMetrics = {
     rttMs: null,
     lastLocalActionMs: null,
@@ -139,12 +136,42 @@ export class RemoteTransport implements GameTransport {
   constructor(
     fallbackState: GameState,
     callbacks: RemoteTransportCallbacks,
-    wsUrl = defaultWsUrl(),
   ) {
     this.state = fallbackState;
     this.confirmedState = fallbackState;
     this.callbacks = callbacks;
-    this.wsUrl = wsUrl;
+
+    this.unsubJson = wsGateway.subscribeJson((msg, byteLength) => {
+      if (!this.disposed) {
+        this.handleServerMessage(msg, byteLength);
+      }
+    });
+    this.unsubBinary = wsGateway.subscribeBinary((packet) => {
+      if (!this.disposed) {
+        this.callbacks.onVoiceFrame?.(packet);
+      }
+    });
+    this.unsubState = wsGateway.subscribeState((connected) => {
+      if (this.disposed) return;
+      if (connected) {
+        if (this.activeSession && !this.explicitLeave) {
+          this.send({
+            type: 'JOIN_ROOM',
+            roomCode: this.activeSession.roomCode,
+            name: this.activeSession.name,
+            seatToken: this.activeSession.seatToken,
+          });
+        }
+        this.startPingLoop();
+      } else {
+        this.stopPingLoop();
+      }
+    });
+
+    wsGateway.connect();
+    if (wsGateway.isConnected()) {
+      this.startPingLoop();
+    }
   }
 
   getState(): GameState {
@@ -159,7 +186,7 @@ export class RemoteTransport implements GameTransport {
     const startMs = performance.now();
     const expectedSeq = this.confirmedState.seq;
 
-    // 1. Validate & execute optimistically on the client in ~0.08ms (throws synchronously if illegal)
+    // 1. Validate & execute optimistically on the client in ~0.08ms
     const predicted = applyAction(this.state, action);
     const hash = computeGameStateHash(predicted);
     const localApplyMs = performance.now() - startMs;
@@ -175,7 +202,7 @@ export class RemoteTransport implements GameTransport {
     // 2. Transmit compact action immediately over TCP_NODELAY WebSocket
     this.send({ type: 'DISPATCH_ACTION', action, expectedSeq });
 
-    // 3. Emit predicted state immediately for 0ms perceived action latency!
+    // 3. Emit predicted state immediately for 0ms perceived action latency
     this.emitState(predicted);
   }
 
@@ -249,26 +276,9 @@ export class RemoteTransport implements GameTransport {
     this.send({ type: 'VOICE_STATE', joined, muted });
   }
 
-  /**
-   * Sends a compact binary voice audio frame directly to the server for room relay.
-   * Never queues into the JSON outbox and drops cleanly if socket backpressure builds up,
-   * ensuring voice traffic never delays gameplay actions.
-   */
   sendVoiceFrame(packet: Uint8Array): void {
-    if (
-      this.disposed ||
-      !this.ws ||
-      this.ws.readyState !== WebSocket.OPEN ||
-      this.ws.bufferedAmount > 32_768
-    ) {
-      return;
-    }
-    // Pass a clean standalone ArrayBuffer for 100% compatibility across Safari & OEM Android WebViews
-    const payload =
-      packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
-        ? packet.buffer
-        : packet.slice().buffer;
-    this.ws.send(payload);
+    if (this.disposed) return;
+    wsGateway.sendBinary(packet);
   }
 
   leaveRoom(): void {
@@ -276,139 +286,41 @@ export class RemoteTransport implements GameTransport {
     this.activeSession = null;
     this.pendingOptimistic = null;
     saveStoredOnlineSession(null);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'LEAVE_ROOM' } satisfies ClientMessage));
+    if (wsGateway.isConnected()) {
+      wsGateway.sendJson({ type: 'LEAVE_ROOM' });
     }
     this.dispose();
   }
 
   dispose(): void {
     this.disposed = true;
-    this.clearReconnectTimer();
     this.stopPingLoop();
-    this.outbox = [];
     this.listeners.clear();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.ws = null;
-    }
-  }
-
-  private ensureSocket(): void {
-    if (this.disposed) return;
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN ||
-        this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    const ws = new WebSocket(this.wsUrl);
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
-
-    ws.addEventListener('open', () => {
-      if (this.disposed || this.ws !== ws) return;
-      this.reconnectAttempts = 0;
-
-      // Flush pending messages (or re-authenticate active seat on reconnect)
-      if (this.outbox.length > 0) {
-        const queued = this.outbox.splice(0, this.outbox.length);
-        for (const msg of queued) {
-          ws.send(JSON.stringify(msg));
-        }
-      } else if (this.activeSession) {
-        ws.send(
-          JSON.stringify({
-            type: 'JOIN_ROOM',
-            roomCode: this.activeSession.roomCode,
-            name: this.activeSession.name,
-            seatToken: this.activeSession.seatToken,
-          } satisfies ClientMessage),
-        );
-      }
-
-      this.startPingLoop();
-    });
-
-    ws.addEventListener('message', (event) => {
-      if (this.disposed || this.ws !== ws) return;
-      if (event.data instanceof ArrayBuffer) {
-        this.callbacks.onVoiceFrame?.(new Uint8Array(event.data));
-        return;
-      }
-      if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
-        void event.data.arrayBuffer().then((buf) => {
-          if (!this.disposed && this.ws === ws) {
-            this.callbacks.onVoiceFrame?.(new Uint8Array(buf));
-          }
-        });
-        return;
-      }
-      const rawText = String(event.data);
-      try {
-        const msg = JSON.parse(rawText) as ServerMessage;
-        this.handleServerMessage(msg, rawText.length);
-      } catch {
-        this.callbacks.onError('收到无法解析的服务器数据');
-      }
-    });
-
-    ws.addEventListener('error', () => {
-      if (this.disposed || this.ws !== ws) return;
-      if (!this.activeSession && this.reconnectAttempts === 0) {
-        this.callbacks.onError('无法连接联机服务器，请确认服务已启动');
-      }
-    });
-
-    ws.addEventListener('close', () => {
-      if (this.disposed || this.ws !== ws) return;
-      this.ws = null;
-      this.stopPingLoop();
-      if (this.explicitLeave) return;
-
-      if (this.activeSession && this.reconnectAttempts < 5) {
-        this.reconnectAttempts += 1;
-        const delayMs = Math.min(4000, 500 * Math.pow(1.8, this.reconnectAttempts - 1));
-        this.clearReconnectTimer();
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          this.ensureSocket();
-        }, delayMs);
-      } else {
-        this.callbacks.onDisconnected?.();
-      }
-    });
+    this.unsubJson?.();
+    this.unsubBinary?.();
+    this.unsubState?.();
+    this.unsubJson = null;
+    this.unsubBinary = null;
+    this.unsubState = null;
   }
 
   private send(msg: ClientMessage): void {
     if (this.disposed) return;
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-      return;
-    }
-    this.outbox.push(msg);
-    this.ensureSocket();
+    wsGateway.sendJson(msg);
   }
 
   private sendPing(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!wsGateway.isConnected()) return;
     const msg: ClientMessage =
       this.smoothedRttMs !== null
         ? { type: 'PING', ts: performance.now(), rttMs: this.smoothedRttMs }
         : { type: 'PING', ts: performance.now() };
-    this.ws.send(JSON.stringify(msg));
+    wsGateway.sendJson(msg);
   }
 
   private startPingLoop(): void {
     this.stopPingLoop();
     this.hasReportedInitialRtt = false;
-    // Measure immediately on open, then calibrate quickly, then steady 2s heartbeat
     this.sendPing();
     this.initialPingTimer = setTimeout(() => {
       this.initialPingTimer = null;
@@ -452,7 +364,6 @@ export class RemoteTransport implements GameTransport {
         this.metrics.rttMs = displayRtt;
         this.callbacks.onLatencyUpdate({}, displayRtt);
 
-        // Push first measured RTT immediately so everyone in the lobby sees real ping in <100ms
         if (!this.hasReportedInitialRtt && this.activeSession) {
           this.hasReportedInitialRtt = true;
           this.sendPing();
@@ -483,7 +394,6 @@ export class RemoteTransport implements GameTransport {
           this.confirmedState = msg.game;
         }
         this.callbacks.onRoomJoined(msg);
-        // Report our RTT immediately after joining a room
         if (this.smoothedRttMs !== null) {
           this.hasReportedInitialRtt = true;
           this.sendPing();
@@ -525,7 +435,6 @@ export class RemoteTransport implements GameTransport {
               : null,
           );
         } else {
-          // Rare divergence fallback: request authoritative full snapshot
           this.pendingOptimistic = null;
           this.send({ type: 'REQUEST_SYNC' });
         }
@@ -574,7 +483,6 @@ export class RemoteTransport implements GameTransport {
         this.callbacks.onRoomLeft();
         break;
       case 'ERROR':
-        // Roll back any unconfirmed optimistic action cleanly
         if (this.pendingOptimistic !== null) {
           this.pendingOptimistic = null;
           this.state = this.confirmedState;
@@ -582,13 +490,9 @@ export class RemoteTransport implements GameTransport {
         }
         this.callbacks.onError(msg.message);
         break;
-    }
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+      default:
+        // Global user/presence/invite messages are handled by useGameStore's gateway listener
+        break;
     }
   }
 }

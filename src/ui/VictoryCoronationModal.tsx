@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Crown, RotateCcw, Sparkles, Trophy } from 'lucide-react';
+import { Crown, Home, RotateCcw, Sparkles, Trophy } from 'lucide-react';
 import {
   GEM_COLORS,
   GEM_META,
@@ -375,6 +375,7 @@ export function VictoryCoronationModal() {
   const startNewGame = useGameStore((s) => s.startNewGame);
   const rematchOnlineGame = useGameStore((s) => s.rematchOnlineGame);
   const leaveOnlineRoom = useGameStore((s) => s.leaveOnlineRoom);
+  const returnToMainHall = useGameStore((s) => s.returnToMainHall);
   const setShowSetupModal = useGameStore((s) => s.setShowSetupModal);
 
   const [revealed, setRevealed] = useState(false);
@@ -811,9 +812,10 @@ export function VictoryCoronationModal() {
                   <button
                     type="button"
                     onClick={leaveOnlineRoom}
-                    className={`px-4 py-2.5 rounded-[10px] bg-white/[0.05] border border-[#e6d5b2]/[0.14] hover:bg-white/[0.10] hover:border-[#d47482]/45 text-[#e8dfd0] hover:text-[#f4c6cd] text-[13px] font-medium cursor-pointer ${BUTTON_MOTION}`}
+                    className={`px-4 py-2.5 rounded-[10px] bg-white/[0.05] border border-[#e6d5b2]/[0.14] hover:bg-white/[0.10] hover:border-[#d47482]/45 text-[#e8dfd0] hover:text-[#f4c6cd] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${BUTTON_MOTION}`}
                   >
-                    退出房间
+                    <Home size={14} strokeWidth={1.85} absoluteStrokeWidth />
+                    <span>返回主厅</span>
                   </button>
                 </>
               ) : (
@@ -845,6 +847,14 @@ export function VictoryCoronationModal() {
                     className={`px-4 py-2.5 rounded-[10px] bg-white/[0.05] border border-[#e6d5b2]/[0.14] hover:bg-white/[0.10] hover:border-[#d6b873]/45 text-[#e8dfd0] hover:text-[#faf4e8] text-[13px] font-medium cursor-pointer ${BUTTON_MOTION}`}
                   >
                     调整席位
+                  </button>
+                  <button
+                    type="button"
+                    onClick={returnToMainHall}
+                    className={`px-3.5 py-2.5 rounded-[10px] bg-white/[0.04] border border-[#e6d5b2]/[0.12] hover:bg-white/[0.09] text-[#cfc5b2] hover:text-[#faf4e8] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${BUTTON_MOTION}`}
+                  >
+                    <Home size={14} strokeWidth={1.85} absoluteStrokeWidth />
+                    <span>主厅</span>
                   </button>
                 </>
               )}

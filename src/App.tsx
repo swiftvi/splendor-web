@@ -5,8 +5,8 @@ import { PerfDomHarness } from './scene/perfMonitor';
 import { selectPrimaryPlayerIndex, useGameStore } from './store/useGameStore';
 import { ActionDock } from './ui/ActionDock';
 import { CelebrationOverlay } from './ui/CelebrationOverlay';
-import { YourTurnCueOverlay } from './ui/TurnCueOverlay';
-import { TurnTimerSoundDriver } from './ui/TurnTimer';
+import { InviteOverlay } from './ui/InviteOverlay';
+import { MainHall } from './ui/MainHall';
 import {
   LocalHandoffModal,
   PortraitOrientationHint,
@@ -15,35 +15,57 @@ import {
   ToastBanner,
   VictoryModal,
 } from './ui/Modals';
+import { OnlineUsersPopover } from './ui/OnlineUsersPopover';
 import { PlayerDetailModal } from './ui/PlayerDetailModal';
 import { PlayerDock } from './ui/PlayerDock';
 import { TopBar } from './ui/TopBar';
+import { YourTurnCueOverlay } from './ui/TurnCueOverlay';
+import { TurnTimerSoundDriver } from './ui/TurnTimer';
 
 export function App() {
+  const appScreen = useGameStore((s) => s.appScreen);
   const primaryPlayerIndex = useGameStore(selectPrimaryPlayerIndex);
   const setBgmPlaying = useGameStore((s) => s.setBgmPlaying);
+  const initPresence = useGameStore((s) => s.initPresence);
 
   useEffect(() => {
+    initPresence();
     bgmPlayer.armAutoplayUnlock();
     return bgmPlayer.subscribe(setBgmPlaying);
-  }, [setBgmPlaying]);
+  }, [initPresence, setBgmPlaying]);
+
+  const isPlaying = appScreen === 'playing';
 
   return (
     <main className="relative w-full h-full overflow-hidden">
-      <BoardScene />
-      <TopBar primaryPlayerIndex={primaryPlayerIndex} />
-      <CelebrationOverlay />
-      <YourTurnCueOverlay />
+      <div
+        className={`w-full h-full ${isPlaying ? '' : 'pointer-events-none'}`}
+      >
+        <BoardScene />
+      </div>
+
+      {isPlaying ? (
+        <>
+          <TopBar primaryPlayerIndex={primaryPlayerIndex} />
+          <CelebrationOverlay />
+          <YourTurnCueOverlay />
+          <ActionDock />
+          <PlayerDock primaryPlayerIndex={primaryPlayerIndex} />
+          <PortraitOrientationHint />
+          <LocalHandoffModal />
+          <PlayerDetailModal />
+          <VictoryModal />
+        </>
+      ) : (
+        <MainHall />
+      )}
+
       <TurnTimerSoundDriver />
+      <OnlineUsersPopover />
+      <InviteOverlay />
       <ToastBanner />
-      <ActionDock />
-      <PlayerDock primaryPlayerIndex={primaryPlayerIndex} />
-      <PortraitOrientationHint />
-      <LocalHandoffModal />
-      <PlayerDetailModal />
       <SetupModal />
       <RulesModal />
-      <VictoryModal />
       <PerfDomHarness />
     </main>
   );

@@ -6,6 +6,7 @@ import {
   Copy,
   Crown,
   Dices,
+  Edit3,
   Feather,
   Gem,
   Globe,
@@ -14,6 +15,7 @@ import {
   MicOff,
   Minus,
   Plus,
+  Send,
   User,
   Users,
   Wifi,
@@ -35,6 +37,7 @@ import {
 } from '../game-core';
 import { DEFAULT_PLAYERS, useGameStore } from '../store/useGameStore';
 import { useDeviceLayout } from '../utils/device';
+import { pickRandomNickname } from '../utils/nicknames';
 import {
   DEFAULT_TURN_TIME_LIMIT_SEC,
   MAX_ROOM_PLAYERS,
@@ -55,56 +58,6 @@ import { VictoryCoronationModal } from './VictoryCoronationModal';
 
 const AI_NAMES = ['美第奇商匠', '威尼斯珠宝商', '安特卫普行家', '佛罗伦萨大师'];
 const HUMAN_DEFAULT_NAMES = ['玩家一', '玩家二', '玩家三', '玩家四'];
-
-const RANDOM_NICKNAME_POOL = [
-  '翡冷翠伯爵',
-  '威尼斯船主',
-  '红玉收藏家',
-  '星芒切磨师',
-  '鎏金典当行',
-  '热那亚领航',
-  '祖母绿勋爵',
-  '黑曜石匠人',
-  '蓝钻鉴宝师',
-  '里亚托商贾',
-  '圣马可执政',
-  '银帆商队长',
-  '琥珀行商',
-  '皇冠宝石匠',
-  '月光镶嵌师',
-  '米兰铸币官',
-  '布鲁日行会',
-  '红宝石公爵',
-  '星辉鉴赏家',
-  '翡翠航运商',
-  '紫晶炼金师',
-  '晨露切工师',
-  '亚得里亚客',
-  '丝路珠宝商',
-  '宫廷司库官',
-  '星辰矿场主',
-  '玫瑰金匠',
-  '深海蓝钻客',
-  '云母鉴宝人',
-  '黑钻大掌柜',
-  '罗马典藏家',
-  '黄金海岸客',
-  '银月行商',
-  '霜钻公爵',
-  '绯红工坊主',
-  '碧玉商船长',
-] as const;
-
-function pickRandomNickname(exclude: Iterable<string> = []): string {
-  const excluded = new Set<string>();
-  for (const name of exclude) {
-    const trimmed = name.trim();
-    if (trimmed) excluded.add(trimmed);
-  }
-  const candidates = RANDOM_NICKNAME_POOL.filter((n) => !excluded.has(n));
-  const pool = candidates.length > 0 ? candidates : RANDOM_NICKNAME_POOL;
-  return pool[Math.floor(Math.random() * pool.length)];
-}
 
 const SEAT_LABELS_BY_COUNT: Record<number, readonly string[]> = {
   2: ['下席', '上席'],
@@ -414,8 +367,14 @@ function TurnTimeSelector({
 export function SetupModal() {
   const show = useGameStore((s) => s.showSetupModal);
   const setupModalTab = useGameStore((s) => s.setupModalTab);
+  const localSetupSubMode = useGameStore((s) => s.localSetupSubMode);
   const setShow = useGameStore((s) => s.setShowSetupModal);
   const startNewGame = useGameStore((s) => s.startNewGame);
+  const userProfile = useGameStore((s) => s.userProfile);
+  const onlineUsers = useGameStore((s) => s.onlineUsers);
+  const sentInviteCooldowns = useGameStore((s) => s.sentInviteCooldowns);
+  const inviteOnlineUser = useGameStore((s) => s.inviteOnlineUser);
+  const setShowOnlineUsersPanel = useGameStore((s) => s.setShowOnlineUsersPanel);
   const currentWinningPoints = useGameStore((s) => s.game.winningPoints);
   const localPassHandoffEnabled = useGameStore(
     (s) => s.localPassHandoffEnabled,
@@ -466,10 +425,18 @@ export function SetupModal() {
     number | null
   >(DEFAULT_TURN_TIME_LIMIT_SEC);
   const [activeTab, setActiveTab] = useState<'local' | 'online'>(setupModalTab);
-  const [nickname, setNickname] = useState(() => pickRandomNickname());
+  const [nickname, setNickname] = useState(
+    () => userProfile?.username || pickRandomNickname(),
+  );
   const [lobbySelfName, setLobbySelfName] = useState('');
   const [joinCode, setJoinCode] = useState(pendingInviteCode ?? '');
   const [copiedLink, setCopiedLink] = useState(false);
+
+  useEffect(() => {
+    if (userProfile?.username) {
+      setNickname(userProfile.username);
+    }
+  }, [userProfile?.username]);
 
   const myLobbySeatName =
     room && localSeatIndex !== null ? room.seats[localSeatIndex]?.name ?? '' : '';
@@ -483,10 +450,30 @@ export function SetupModal() {
   useEffect(() => {
     if (show) {
       setActiveTab(setupModalTab);
+      setLocalSubMode(localSetupSubMode);
       setPassHandoffDraft(localPassHandoffEnabled);
       setLocalTurnTimeDraft(currentLocalTurnTimeLimitSec);
+      setPlayers((prev) => {
+        const next = buildSeatsForMode(localSetupSubMode, prev.length, prev);
+        if (
+          userProfile?.username &&
+          next[0] &&
+          next[0].type === 'human' &&
+          (next[0].name === '你' || next[0].name === '玩家一')
+        ) {
+          next[0] = { ...next[0], name: userProfile.username };
+        }
+        return next;
+      });
     }
-  }, [show, setupModalTab, localPassHandoffEnabled, currentLocalTurnTimeLimitSec]);
+  }, [
+    show,
+    setupModalTab,
+    localSetupSubMode,
+    localPassHandoffEnabled,
+    currentLocalTurnTimeLimitSec,
+    userProfile?.username,
+  ]);
 
   useEffect(() => {
     if (pendingInviteCode) {
@@ -861,35 +848,57 @@ export function SetupModal() {
       ) : !isInRoom ? (
         /* Online Entry: Create or Join Room */
         <div className="space-y-4">
-          <div>
-            <label
-              htmlFor="online-nickname"
-              className="block text-[11.5px] text-[#bdb29c] mb-1.5"
-            >
-              你的昵称
-            </label>
-            <div className="w-full h-10 pl-3 pr-1.5 rounded-[9px] bg-black/35 border border-[#e6d5b2]/[0.16] focus-within:border-[#d6b873] flex items-center gap-2 transition-colors">
-              <input
-                id="online-nickname"
-                type="text"
-                value={nickname}
-                maxLength={14}
-                placeholder="输入昵称"
-                onChange={(e) => setNickname(e.target.value)}
-                className="flex-1 min-w-0 bg-transparent text-[13.5px] text-[#f4ede0] placeholder:text-[#7c7364] outline-none"
-              />
+          {userProfile ? (
+            <div className="px-3.5 py-2.5 rounded-[10px] bg-black/28 border border-[#e6d5b2]/[0.14] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10.5px] text-[#9e937f]">当前唯一 ID</div>
+                <div className="font-display text-[14px] font-bold text-[#fae8b8] truncate">
+                  {userProfile.username}
+                </div>
+              </div>
               <button
                 type="button"
-                aria-label="随机生成联机昵称"
-                title="随机生成昵称"
-                onClick={() => setNickname((curr) => pickRandomNickname([curr]))}
-                className={`h-7 px-2 rounded-[6.5px] inline-flex items-center gap-1 bg-white/[0.05] hover:bg-[#e2c57a]/16 border border-[#e6d5b2]/[0.12] hover:border-[#d6b873]/48 text-[11px] font-medium text-[#d8caa8] hover:text-[#f7e4ac] cursor-pointer shrink-0 ${MODAL_BUTTON_MOTION}`}
+                onClick={() => {
+                  setShow(false);
+                  setShowOnlineUsersPanel(true);
+                }}
+                className={`h-7 px-2.5 rounded-[7px] bg-white/[0.06] hover:bg-[#e2c57a]/16 border border-[#e6d5b2]/[0.16] hover:border-[#d6b873]/55 text-[11px] font-medium text-[#e6d5b2] inline-flex items-center gap-1 cursor-pointer shrink-0 ${MODAL_BUTTON_MOTION}`}
               >
-                <Dices size={13.5} strokeWidth={1.75} absoluteStrokeWidth />
-                <span>随机</span>
+                <Edit3 size={11} strokeWidth={1.85} absoluteStrokeWidth />
+                <span>改名 / 在线玩家</span>
               </button>
             </div>
-          </div>
+          ) : (
+            <div>
+              <label
+                htmlFor="online-nickname"
+                className="block text-[11.5px] text-[#bdb29c] mb-1.5"
+              >
+                你的昵称
+              </label>
+              <div className="w-full h-10 pl-3 pr-1.5 rounded-[9px] bg-black/35 border border-[#e6d5b2]/[0.16] focus-within:border-[#d6b873] flex items-center gap-2 transition-colors">
+                <input
+                  id="online-nickname"
+                  type="text"
+                  value={nickname}
+                  maxLength={14}
+                  placeholder="输入昵称"
+                  onChange={(e) => setNickname(e.target.value)}
+                  className="flex-1 min-w-0 bg-transparent text-[13.5px] text-[#f4ede0] placeholder:text-[#7c7364] outline-none"
+                />
+                <button
+                  type="button"
+                  aria-label="随机生成联机昵称"
+                  title="随机生成昵称"
+                  onClick={() => setNickname((curr) => pickRandomNickname([curr]))}
+                  className={`h-7 px-2 rounded-[6.5px] inline-flex items-center gap-1 bg-white/[0.05] hover:bg-[#e2c57a]/16 border border-[#e6d5b2]/[0.12] hover:border-[#d6b873]/48 text-[11px] font-medium text-[#d8caa8] hover:text-[#f7e4ac] cursor-pointer shrink-0 ${MODAL_BUTTON_MOTION}`}
+                >
+                  <Dices size={13.5} strokeWidth={1.75} absoluteStrokeWidth />
+                  <span>随机</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="rounded-[10px] px-3 bg-black/22 border border-[#e6d5b2]/[0.10] divide-y divide-[#e6d5b2]/[0.09]">
             <WinningPointsSelector
@@ -1228,6 +1237,62 @@ export function SetupModal() {
                 <span>开局时将自动随机打乱所有玩家席位与先后手顺序</span>
               </p>
             )}
+
+            {/* Quick 1-click invite bar for currently online idle players */}
+            {room.status === 'lobby' &&
+              room.seats.length < MAX_ROOM_PLAYERS && (() => {
+                const seatedUserIds = new Set(
+                  room.seats
+                    .map((s) => s.userId)
+                    .filter((id): id is string => Boolean(id)),
+                );
+                const invitable = onlineUsers.filter(
+                  (u) =>
+                    u.userId !== userProfile?.userId &&
+                    !seatedUserIds.has(u.userId) &&
+                    u.status !== 'playing',
+                );
+                if (invitable.length === 0) return null;
+                const nowMs = Date.now();
+                return (
+                  <div className="mt-3 rounded-[10px] px-3 py-2.5 bg-[#15231c]/72 border border-[#5ec294]/30">
+                    <div className="text-[11px] font-semibold text-[#9be7c2] mb-2 flex items-center gap-1.5">
+                      <Users size={11.5} strokeWidth={1.9} />
+                      <span>邀请在线玩家加入（{invitable.length} 人可邀）</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {invitable.map((u) => {
+                        const cdUntil = sentInviteCooldowns[u.userId] ?? 0;
+                        const onCooldown = cdUntil > nowMs;
+                        return (
+                          <button
+                            key={u.userId}
+                            type="button"
+                            disabled={onCooldown}
+                            onClick={() => inviteOnlineUser(u.userId)}
+                            className={`h-7 px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${MODAL_BUTTON_MOTION} ${
+                              onCooldown
+                                ? 'bg-[#e2c57a]/12 border-[#d6b873]/38 text-[#edd593]'
+                                : 'bg-black/32 hover:bg-[#e2c57a]/20 border-[#e6d5b2]/[0.18] hover:border-[#e2c57a]/65 text-[#f2ead9]'
+                            }`}
+                          >
+                            <span className="max-w-[96px] truncate">
+                              {u.username}
+                            </span>
+                            {onCooldown ? (
+                              <span className="text-[10px] text-[#e2c57a]">
+                                已邀
+                              </span>
+                            ) : (
+                              <Send size={10} className="text-[#e2c57a]" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
 
           {onlineError && (

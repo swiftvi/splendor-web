@@ -6,6 +6,7 @@ import {
   Crown,
   Feather,
   Globe,
+  Home,
   Lock,
   Mic,
   MicOff,
@@ -49,6 +50,7 @@ import {
   getLatencyDotClass,
   getLatencyToneClass,
 } from './latencyFormat';
+import { OnlineUsersButton } from './OnlineUsersPopover';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 import { VoiceControllerButton } from './VoiceController';
@@ -1700,6 +1702,7 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   );
   const setShowSetupModal = useGameStore((s) => s.setShowSetupModal);
   const setShowRulesModal = useGameStore((s) => s.setShowRulesModal);
+  const returnToMainHall = useGameStore((s) => s.returnToMainHall);
   const inspectPlayer = useGameStore((s) => s.inspectPlayer);
 
   const getOnlineState = (playerId: string): OpponentOnlineMeta | undefined => {
@@ -1890,8 +1893,10 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
           ))}
         </div>
 
-        {/* Right: Sleek Floating Smoked-Glass Control Pill */}
-        <div className="pointer-events-auto relative shrink-0">
+        {/* Right: Collapsed Online Users Pill + Floating Smoked-Glass Control Pill */}
+        <div className="pointer-events-auto relative shrink-0 flex items-center gap-1.5">
+          <OnlineUsersButton />
+
           <nav
             aria-label="桌面控制"
             className="hud-glass rounded-full p-1 flex items-center gap-0.5 whitespace-nowrap"
@@ -1958,6 +1963,21 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
               className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-[#e2c57a] hover:text-[#f2dfb0] hover:bg-[#e2c57a]/[0.12] cursor-pointer ${TOOLBAR_BUTTON_MOTION}`}
             >
               <RotateCcw
+                size={14}
+                strokeWidth={1.7}
+                absoluteStrokeWidth
+                className="shrink-0"
+              />
+            </button>
+
+            <button
+              type="button"
+              onClick={returnToMainHall}
+              title="返回主厅"
+              aria-label="返回主厅"
+              className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer ${TOOLBAR_BUTTON_MOTION}`}
+            >
+              <Home
                 size={14}
                 strokeWidth={1.7}
                 absoluteStrokeWidth

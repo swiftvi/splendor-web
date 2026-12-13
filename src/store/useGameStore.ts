@@ -33,12 +33,22 @@ import {
   saveStoredOnlineSession,
 } from '../transport/RemoteTransport';
 import {
+  INVITE_COOLDOWN_MS,
+  OnlineUserInfo,
+  RoomInvitePayload,
   RoomSnapshot,
   SeatVoiceState,
   TurnTimerSync,
+  UserProfile,
   clampTurnTimeLimitSec,
   normalizeRoomCode,
+  validateUsername,
 } from '../transport/multiplayerProtocol';
+import {
+  loadStoredUserProfile,
+  saveStoredUserProfile,
+  wsGateway,
+} from '../transport/WsGateway';
 
 export type InspectedTarget =
   | { kind: 'board'; tier: CardTier; slotIndex: number; card: DevelopmentCard }
@@ -587,7 +597,32 @@ function toActiveTurnTimer(
   };
 }
 
+export type AppScreen = 'hall' | 'playing';
+export type UserAuthStatus = 'loading' | 'needs_name' | 'ready' | 'offline';
+
+export interface ActiveIncomingInvite extends RoomInvitePayload {
+  receivedAtPerfMs: number;
+  expiresAtPerfMs: number;
+}
+
+export interface UsernameCheckState {
+  username: string;
+  available: boolean;
+  reason?: string;
+}
+
 export interface GameStoreState {
+  appScreen: AppScreen;
+  wsConnected: boolean;
+  userProfile: UserProfile | null;
+  authStatus: UserAuthStatus;
+  userError: string | null;
+  usernameCheck: UsernameCheckState | null;
+  onlineUsers: OnlineUserInfo[];
+  incomingInvites: ActiveIncomingInvite[];
+  sentInviteCooldowns: Record<string, number>;
+  showOnlineUsersPanel: boolean;
+  localSetupSubMode: 'solo' | 'pass';
   transport: GameTransport;
   connectionMode: 'local' | 'remote';
   onlineStatus: OnlineStatus;
@@ -643,6 +678,23 @@ export interface GameStoreState {
   toast: ToastMessage | null;
 
   // Actions
+  initPresence: () => void;
+  registerUser: (username: string) => void;
+  checkUsername: (username: string) => void;
+  renameUser: (username: string) => void;
+  clearUserError: () => void;
+  setShowOnlineUsersPanel: (open: boolean) => void;
+  inviteOnlineUser: (
+    targetUserId: string,
+    options?: { winningPoints?: number; turnTimeLimitSec?: number | null },
+  ) => void;
+  respondToInvite: (inviteId: string, accept: boolean) => void;
+  dismissInvite: (inviteId: string) => void;
+  returnToMainHall: () => void;
+  openSetupForMode: (
+    tab: 'local' | 'online',
+    localSubMode?: 'solo' | 'pass',
+  ) => void;
   startNewGame: (players: PlayerConfig[], options?: StartLocalGameOptions) => void;
   setLocalPassHandoffEnabled: (enabled: boolean) => void;
   confirmLocalHandoff: () => void;
@@ -755,6 +807,7 @@ export function selectPrimaryPlayerIndex(
 export function selectCanLocalHumanAct(
   s: Pick<
     GameStoreState,
+    | 'appScreen'
     | 'connectionMode'
     | 'onlineStatus'
     | 'localSeatIndex'
@@ -764,6 +817,7 @@ export function selectCanLocalHumanAct(
     | 'game'
   >,
 ): boolean {
+  if (s.appScreen !== 'playing') return false;
   if (s.game.phase === 'GAME_OVER') return false;
   const current = s.game.players[s.game.currentPlayerIndex];
   if (!current || current.type !== 'human') return false;
@@ -837,19 +891,20 @@ function isSameInspectedTarget(
 const initialTransport = new LocalTransport({ players: DEFAULT_PLAYERS });
 const initialInviteCode = readInitialInviteCode();
 const initialStoredSession = loadStoredOnlineSession();
+const initialStoredUser = loadStoredUserProfile();
 const shouldAutoReconnectOnBoot = Boolean(
   initialStoredSession &&
     (!initialInviteCode || initialStoredSession.roomCode === initialInviteCode),
 );
-const shouldOpenInviteModalOnBoot = Boolean(
-  initialInviteCode && !shouldAutoReconnectOnBoot,
-);
 
 export const useGameStore = create<GameStoreState>((set, get) => {
+  let presenceInitialized = false;
+  let bootAutoJoinAttempted = false;
   let silentReconnectInFlight = false;
   let handoffTimer: ReturnType<typeof setTimeout> | null = null;
   let turnCueSoundTimer: ReturnType<typeof setTimeout> | null = null;
   let localTurnTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const inviteExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const clearHandoffTimer = () => {
     if (handoffTimer !== null) {
@@ -998,6 +1053,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           ? cur.turnTimer
           : toActiveTurnTimer(cur.room?.turnTimer);
       set({
+        appScreen: 'playing',
         game: nextState,
         localSeatIndex: resolvedSeatIndex,
         turnTimer: syncedTimer,
@@ -1017,6 +1073,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         turnCueAt: startsAsMyTurn && !hiddenNow ? now : cur.turnCueAt,
         pendingTurnCueReveal: startsAsMyTurn && hiddenNow,
         showSetupModal: false,
+        showOnlineUsersPanel: false,
       });
       const firstPlayer = nextState.players[0];
       if (startsAsMyTurn) {
@@ -1095,6 +1152,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     const nextPendingHandoff =
       nextState.phase === 'GAME_OVER' ? null : cur.pendingHandoffPlayerIndex;
     const nextCanLocalAct = selectCanLocalHumanAct({
+      appScreen: cur.appScreen,
       connectionMode: cur.connectionMode,
       onlineStatus: cur.connectionMode === 'remote' ? 'playing' : cur.onlineStatus,
       localSeatIndex: cur.localSeatIndex,
@@ -1380,6 +1438,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         );
         voiceEngine.syncPeersWithRoster(voiceStates);
         set((prev) => ({
+          appScreen: isPlaying ? 'playing' : prev.appScreen,
           connectionMode: 'remote',
           onlineStatus: isPlaying ? 'playing' : 'lobby',
           onlineError: null,
@@ -1396,7 +1455,9 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           stagedTokens: {},
           discardDraft: {},
           inspected: null,
-          showSetupModal: isPlaying ? false : prev.showSetupModal,
+          showSetupModal: isPlaying ? false : true,
+          setupModalTab: isPlaying ? prev.setupModalTab : 'online',
+          showOnlineUsersPanel: false,
         }));
       },
       onRoomUpdate: (room) => {
@@ -1517,6 +1578,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         local.subscribe(handleStateUpdate);
         syncRoomUrlParam(null);
         set((prev) => ({
+          appScreen: 'hall',
           transport: local,
           connectionMode: 'local',
           onlineStatus: 'idle',
@@ -1537,6 +1599,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           stagedTokens: {},
           discardDraft: {},
           inspected: null,
+          showSetupModal: false,
         }));
       },
       onError: (message) => {
@@ -1617,6 +1680,17 @@ export const useGameStore = create<GameStoreState>((set, get) => {
   };
 
   return {
+    appScreen: 'hall',
+    wsConnected: false,
+    userProfile: initialStoredUser,
+    authStatus: initialStoredUser ? 'loading' : 'needs_name',
+    userError: null,
+    usernameCheck: null,
+    onlineUsers: [],
+    incomingInvites: [],
+    sentInviteCooldowns: {},
+    showOnlineUsersPanel: false,
+    localSetupSubMode: 'solo',
     transport: initialTransport,
     connectionMode: 'local',
     onlineStatus: 'idle',
@@ -1636,7 +1710,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     voicePeerStates: {},
     voicePeerPrefs: {},
     voiceAutoMutedIds: {},
-    pendingInviteCode: shouldOpenInviteModalOnBoot ? initialInviteCode : null,
+    pendingInviteCode: initialInviteCode,
     localPassHandoffEnabled: true,
     localTurnTimeLimitSec: null,
     turnTimer: null,
@@ -1663,10 +1737,350 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     bgmEnabled: initialAudioPrefs.bgmEnabled,
     bgmPlaying: false,
     cameraPreset: 'top',
-    showSetupModal: shouldOpenInviteModalOnBoot,
-    setupModalTab: shouldOpenInviteModalOnBoot ? 'online' : 'local',
+    showSetupModal: false,
+    setupModalTab: 'local',
     showRulesModal: false,
     toast: null,
+
+    initPresence: () => {
+      if (presenceInitialized || typeof window === 'undefined') return;
+      presenceInitialized = true;
+
+      const clearInviteTimer = (inviteId: string) => {
+        const t = inviteExpiryTimers.get(inviteId);
+        if (t !== undefined) {
+          clearTimeout(t);
+          inviteExpiryTimers.delete(inviteId);
+        }
+      };
+
+      const runPendingBootJoin = (profile: UserProfile) => {
+        if (bootAutoJoinAttempted) return;
+        bootAutoJoinAttempted = true;
+        if (shouldAutoReconnectOnBoot && initialStoredSession) {
+          get().joinOnlineRoom(
+            initialStoredSession.roomCode,
+            profile.username,
+            initialStoredSession.seatToken,
+          );
+          return;
+        }
+        const inviteCode = get().pendingInviteCode;
+        if (inviteCode) {
+          get().joinOnlineRoom(inviteCode, profile.username);
+        }
+      };
+
+      wsGateway.subscribeState((connected) => {
+        set({ wsConnected: connected });
+      });
+
+      wsGateway.subscribeJson((msg) => {
+        switch (msg.type) {
+          case 'USER_AUTHED': {
+            if (msg.user) {
+              saveStoredUserProfile(msg.user);
+              set({
+                userProfile: msg.user,
+                authStatus: 'ready',
+                userError: null,
+                usernameCheck: null,
+                onlineUsers: msg.onlineUsers,
+              });
+              runPendingBootJoin(msg.user);
+            } else {
+              saveStoredUserProfile(null);
+              set({
+                userProfile: null,
+                authStatus: 'needs_name',
+                onlineUsers: msg.onlineUsers,
+              });
+            }
+            break;
+          }
+          case 'USER_UPDATED': {
+            saveStoredUserProfile(msg.user);
+            set({
+              userProfile: msg.user,
+              authStatus: 'ready',
+              userError: null,
+              usernameCheck: null,
+            });
+            get().showToast(`已更新唯一 ID：${msg.user.username}`, 'gold');
+            break;
+          }
+          case 'USER_ERROR': {
+            soundEngine.playError();
+            set({ userError: msg.message });
+            break;
+          }
+          case 'USERNAME_CHECK': {
+            set({
+              usernameCheck: {
+                username: msg.username,
+                available: msg.available,
+                reason: msg.reason,
+              },
+            });
+            break;
+          }
+          case 'ONLINE_USERS': {
+            set({ onlineUsers: msg.users });
+            break;
+          }
+          case 'INVITE_SENT': {
+            const until = Date.now() + INVITE_COOLDOWN_MS;
+            set((prev) => ({
+              sentInviteCooldowns: {
+                ...prev.sentInviteCooldowns,
+                [msg.targetUserId]: until,
+              },
+              showOnlineUsersPanel: false,
+              showSetupModal: true,
+              setupModalTab: 'online',
+            }));
+            get().showToast(
+              `已邀请 ${msg.targetUsername} 加入房间 ${msg.roomCode}`,
+              'gold',
+            );
+            setTimeout(() => {
+              set((prev) => {
+                if ((prev.sentInviteCooldowns[msg.targetUserId] ?? 0) > Date.now()) {
+                  return prev;
+                }
+                const next = { ...prev.sentInviteCooldowns };
+                delete next[msg.targetUserId];
+                return { sentInviteCooldowns: next };
+              });
+            }, INVITE_COOLDOWN_MS + 150);
+            break;
+          }
+          case 'INVITE_RECEIVED': {
+            const now = performance.now();
+            const entry: ActiveIncomingInvite = {
+              ...msg.invite,
+              receivedAtPerfMs: now,
+              expiresAtPerfMs: now + msg.invite.expiresInMs,
+            };
+            soundEngine.playYourTurn();
+            clearInviteTimer(entry.inviteId);
+            set((prev) => ({
+              incomingInvites: [
+                ...prev.incomingInvites.filter(
+                  (i) =>
+                    i.inviteId !== entry.inviteId &&
+                    i.fromUserId !== entry.fromUserId,
+                ),
+                entry,
+              ],
+            }));
+            const timer = setTimeout(() => {
+              inviteExpiryTimers.delete(entry.inviteId);
+              set((prev) => ({
+                incomingInvites: prev.incomingInvites.filter(
+                  (i) => i.inviteId !== entry.inviteId,
+                ),
+              }));
+            }, msg.invite.expiresInMs);
+            inviteExpiryTimers.set(entry.inviteId, timer);
+            break;
+          }
+          case 'INVITE_RESPONSE': {
+            if (!msg.accepted) {
+              get().showToast(`${msg.targetUsername} 暂时婉拒了你的邀请`, 'info');
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      });
+
+      wsGateway.connect();
+
+      // Offline grace fallback so local AI / pass-and-play never blocks if WS is unavailable
+      setTimeout(() => {
+        const cur = get();
+        if (cur.authStatus === 'loading' && !cur.wsConnected) {
+          set({ authStatus: cur.userProfile ? 'ready' : 'needs_name' });
+        }
+      }, 2400);
+    },
+
+    registerUser: (rawUsername) => {
+      const validated = validateUsername(rawUsername);
+      if (!validated.valid) {
+        soundEngine.playError();
+        set({ userError: validated.reason });
+        return;
+      }
+      set({ userError: null });
+      if (!wsGateway.isConnected()) {
+        // Offline local fallback while still attempting server registration when reconnected
+        const offlineProfile: UserProfile = {
+          userId: `local_${Date.now().toString(36)}`,
+          username: validated.name,
+          token: `offline_${Date.now().toString(36)}`,
+        };
+        saveStoredUserProfile(offlineProfile);
+        set({
+          userProfile: offlineProfile,
+          authStatus: 'ready',
+          userError: null,
+        });
+        wsGateway.sendJson({ type: 'AUTH_USER', desiredUsername: validated.name });
+        return;
+      }
+      wsGateway.sendJson({ type: 'AUTH_USER', desiredUsername: validated.name });
+    },
+
+    checkUsername: (username) => {
+      if (!wsGateway.isConnected()) {
+        const validated = validateUsername(username);
+        set({
+          usernameCheck: validated.valid
+            ? { username, available: true }
+            : { username, available: false, reason: validated.reason },
+        });
+        return;
+      }
+      wsGateway.sendJson({ type: 'CHECK_USERNAME', username });
+    },
+
+    renameUser: (rawUsername) => {
+      const validated = validateUsername(rawUsername);
+      if (!validated.valid) {
+        soundEngine.playError();
+        set({ userError: validated.reason });
+        return;
+      }
+      set({ userError: null });
+      if (!wsGateway.isConnected()) {
+        const cur = get().userProfile;
+        const next: UserProfile = cur
+          ? { ...cur, username: validated.name }
+          : {
+              userId: `local_${Date.now().toString(36)}`,
+              username: validated.name,
+              token: `offline_${Date.now().toString(36)}`,
+            };
+        saveStoredUserProfile(next);
+        set({ userProfile: next, authStatus: 'ready', userError: null });
+        get().showToast(`已更新唯一 ID：${validated.name}`, 'gold');
+        return;
+      }
+      wsGateway.sendJson({ type: 'SET_USERNAME', username: validated.name });
+    },
+
+    clearUserError: () => set({ userError: null }),
+
+    setShowOnlineUsersPanel: (open) =>
+      set({
+        showOnlineUsersPanel: open,
+        ...(open ? { userError: null, usernameCheck: null } : {}),
+      }),
+
+    inviteOnlineUser: (targetUserId, options) => {
+      const cur = get();
+      if (!cur.userProfile) {
+        soundEngine.playError();
+        get().showToast('请先确立你的唯一 ID', 'error');
+        return;
+      }
+      if (!wsGateway.isConnected()) {
+        soundEngine.playError();
+        get().showToast('联机服务暂未连接，请稍后重试', 'error');
+        return;
+      }
+      // Ensure RemoteTransport is attached so auto-created ROOM_JOINED is received immediately
+      ensureRemoteTransport();
+      wsGateway.sendJson({
+        type: 'INVITE_USER',
+        targetUserId,
+        winningPoints: options?.winningPoints,
+        turnTimeLimitSec: options?.turnTimeLimitSec,
+      });
+    },
+
+    respondToInvite: (inviteId, accept) => {
+      const t = inviteExpiryTimers.get(inviteId);
+      if (t !== undefined) {
+        clearTimeout(t);
+        inviteExpiryTimers.delete(inviteId);
+      }
+      set((prev) => ({
+        incomingInvites: prev.incomingInvites.filter(
+          (i) => i.inviteId !== inviteId,
+        ),
+      }));
+      if (accept) {
+        soundEngine.playCardTap();
+        ensureRemoteTransport();
+      }
+      wsGateway.sendJson({ type: 'RESPOND_INVITE', inviteId, accept });
+    },
+
+    dismissInvite: (inviteId) => {
+      const t = inviteExpiryTimers.get(inviteId);
+      if (t !== undefined) {
+        clearTimeout(t);
+        inviteExpiryTimers.delete(inviteId);
+      }
+      set((prev) => ({
+        incomingInvites: prev.incomingInvites.filter(
+          (i) => i.inviteId !== inviteId,
+        ),
+      }));
+    },
+
+    returnToMainHall: () => {
+      silentReconnectInFlight = false;
+      clearHandoffTimer();
+      clearTurnCueSoundTimer();
+      clearLocalTurnTimer();
+      const local = switchToLocalTransport(DEFAULT_PLAYERS);
+      set((prev) => ({
+        appScreen: 'hall',
+        transport: local,
+        connectionMode: 'local',
+        onlineStatus: 'idle',
+        onlineError: null,
+        room: null,
+        localPlayerId: null,
+        localSeatIndex: null,
+        localTurnTimeLimitSec: null,
+        turnTimer: null,
+        localRttMs: null,
+        roomLatencies: {},
+        voicePeerStates: {},
+        voicePeerPrefs: {},
+        voiceAutoMutedIds: {},
+        pendingInviteCode: null,
+        pendingHandoffPlayerIndex: null,
+        lastConfirmedHumanIndex: 0,
+        game: local.getState(),
+        dealBatchId: prev.dealBatchId + 1,
+        stagedTokens: {},
+        discardDraft: {},
+        inspected: null,
+        inspectedPlayerId: null,
+        flyingTokens: [],
+        cardPurchaseEffects: [],
+        nobleVisitEffects: [],
+        dockImpacts: [],
+        showSetupModal: false,
+        showOnlineUsersPanel: false,
+        toast: null,
+      }));
+    },
+
+    openSetupForMode: (tab, localSubMode) =>
+      set((prev) => ({
+        showSetupModal: true,
+        setupModalTab: tab,
+        localSetupSubMode: localSubMode ?? prev.localSetupSubMode,
+        showOnlineUsersPanel: false,
+      })),
 
     startNewGame: (players, options) => {
       clearHandoffTimer();
@@ -1694,6 +2108,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const now = performance.now();
       const initialLocalTimer = scheduleLocalTurnTimer(nextGame, nextTurnLimitSec);
       set({
+        appScreen: 'playing',
         transport: activeTransport,
         connectionMode: 'local',
         onlineStatus: 'idle',
@@ -1729,6 +2144,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         turnCueAt: firstStartsHuman ? now : cur.turnCueAt,
         pendingTurnCueReveal: false,
         showSetupModal: false,
+        showOnlineUsersPanel: false,
         toast: null,
       });
       if (firstStartsHuman) {
@@ -1863,6 +2279,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       silentReconnectInFlight = false;
       const local = switchToLocalTransport(DEFAULT_PLAYERS);
       set((prev) => ({
+        appScreen: prev.connectionMode === 'remote' ? 'hall' : prev.appScreen,
         transport: local,
         connectionMode: 'local',
         onlineStatus: 'idle',
@@ -2354,18 +2771,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   }
 }
 
-// Auto-reconnect an existing tab session (e.g. after page refresh mid-match)
-if (typeof window !== 'undefined' && shouldAutoReconnectOnBoot && initialStoredSession) {
-  queueMicrotask(() => {
-    useGameStore
-      .getState()
-      .joinOnlineRoom(
-        initialStoredSession.roomCode,
-        initialStoredSession.name,
-        initialStoredSession.seatToken,
-      );
-  });
-}
+// Boot auto-reconnect & URL invite auto-join are now triggered cleanly inside `initPresence()`
+// immediately after `USER_AUTHED` confirms the player's persistent unique ID.
 
 // Dev-only VFX verification harness (tree-shaken in production builds)
 if (import.meta.env.DEV && typeof window !== 'undefined') {

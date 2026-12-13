@@ -8,6 +8,65 @@ export const MIN_TURN_TIME_LIMIT_SEC = 10;
 export const MAX_TURN_TIME_LIMIT_SEC = 180;
 export const TURN_TIME_PRESETS = [30, 45, 60, 90] as const;
 
+export const MIN_USERNAME_LENGTH = 1;
+export const MAX_USERNAME_LENGTH = 14;
+export const INVITE_TTL_MS = 30_000;
+export const INVITE_COOLDOWN_MS = 15_000;
+
+export type UserPresenceStatus = 'idle' | 'lobby' | 'playing';
+
+export interface UserProfile {
+  userId: string;
+  username: string;
+  token: string;
+}
+
+export interface OnlineUserInfo {
+  userId: string;
+  username: string;
+  status: UserPresenceStatus;
+  roomCode: string | null;
+  roomSeatCount: number | null;
+  roomMaxPlayers: number | null;
+}
+
+export interface RoomInvitePayload {
+  inviteId: string;
+  roomCode: string;
+  fromUserId: string;
+  fromUsername: string;
+  winningPoints: number;
+  turnTimeLimitSec: number | null;
+  seatCount: number;
+  maxPlayers: number;
+  expiresInMs: number;
+}
+
+export function sanitizeUsername(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\uFEFF]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_USERNAME_LENGTH);
+}
+
+export function normalizeUsernameKey(raw: string): string {
+  return sanitizeUsername(raw).toLowerCase();
+}
+
+export function validateUsername(
+  raw: string,
+): { valid: true; name: string } | { valid: false; reason: string } {
+  const cleaned = sanitizeUsername(raw);
+  if (cleaned.length < MIN_USERNAME_LENGTH) {
+    return { valid: false, reason: '请输入你的唯一 ID（1 至 14 个字符）' };
+  }
+  if (cleaned.length > MAX_USERNAME_LENGTH) {
+    return { valid: false, reason: `ID 最多 ${MAX_USERNAME_LENGTH} 个字符` };
+  }
+  return { valid: true, name: cleaned };
+}
+
 export function clampTurnTimeLimitSec(
   raw: number | null | undefined,
 ): number | null {
@@ -40,6 +99,7 @@ export interface SeatVoiceState {
 export interface RoomSeat {
   seatIndex: number;
   playerId: string;
+  userId?: string;
   name: string;
   type: 'human' | 'ai';
   connected: boolean;
@@ -65,6 +125,16 @@ export interface RoomSnapshot {
 }
 
 export type ClientMessage =
+  | { type: 'AUTH_USER'; token?: string; desiredUsername?: string }
+  | { type: 'CHECK_USERNAME'; username: string }
+  | { type: 'SET_USERNAME'; username: string }
+  | {
+      type: 'INVITE_USER';
+      targetUserId: string;
+      winningPoints?: number;
+      turnTimeLimitSec?: number | null;
+    }
+  | { type: 'RESPOND_INVITE'; inviteId: string; accept: boolean }
   | {
       type: 'CREATE_ROOM';
       name: string;
@@ -89,6 +159,34 @@ export type ClientMessage =
   | { type: 'VOICE_STATE'; joined: boolean; muted: boolean };
 
 export type ServerMessage =
+  | {
+      type: 'USER_AUTHED';
+      user: UserProfile | null;
+      onlineUsers: OnlineUserInfo[];
+    }
+  | { type: 'USER_UPDATED'; user: UserProfile }
+  | { type: 'USER_ERROR'; message: string }
+  | {
+      type: 'USERNAME_CHECK';
+      username: string;
+      available: boolean;
+      reason?: string;
+    }
+  | { type: 'ONLINE_USERS'; users: OnlineUserInfo[] }
+  | {
+      type: 'INVITE_SENT';
+      inviteId: string;
+      targetUserId: string;
+      targetUsername: string;
+      roomCode: string;
+    }
+  | { type: 'INVITE_RECEIVED'; invite: RoomInvitePayload }
+  | {
+      type: 'INVITE_RESPONSE';
+      inviteId: string;
+      targetUsername: string;
+      accepted: boolean;
+    }
   | {
       type: 'ROOM_JOINED';
       room: RoomSnapshot;

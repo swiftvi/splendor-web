@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { ClientMessage, ServerMessage } from '../src/transport/multiplayerProtocol';
 import { ClientConnection, RoomManager } from './roomManager';
+import { UserRegistry, getDefaultUserStorePath } from './userRegistry';
 
 const ATTACHED_FLAG = Symbol('splendor-ws-attached');
 
@@ -24,7 +25,8 @@ export function attachMultiplayerWebSocket(
     return tagged[ATTACHED_FLAG]!;
   }
 
-  const roomManager = new RoomManager();
+  const userRegistry = new UserRegistry(getDefaultUserStorePath());
+  const roomManager = new RoomManager({ userRegistry });
   const wss = new WebSocketServer({
     noServer: true,
     perMessageDeflate: false,
@@ -81,6 +83,8 @@ export function attachMultiplayerWebSocket(
         }
       },
     };
+
+    roomManager.handleConnect(conn);
 
     ws.on('message', (raw, isBinary) => {
       if (isBinary) {

@@ -1,4 +1,7 @@
 import { createServer, type Server as HttpServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -8,6 +11,7 @@ import {
   createGame,
 } from '../src/game-core';
 import { RoomManager, type ClientConnection } from '../server/roomManager';
+import { UserRegistry } from '../server/userRegistry';
 import { attachMultiplayerWebSocket } from '../server/wsBridge';
 import {
   VOICE_FRAME_SAMPLES,
@@ -897,5 +901,173 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('persists globally unique Chinese/English usernames across restarts and immediately releases old names on rename', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'splendor-user-reg-'));
+    const storePath = join(tempDir, 'users.json');
+    try {
+      const reg1 = new UserRegistry(storePath);
+      const rCn = reg1.register('翡冷翠伯爵');
+      expect(rCn.ok).toBe(true);
+      const rEn = reg1.register('Alice');
+      expect(rEn.ok).toBe(true);
+      if (!rCn.ok || !rEn.ok) throw new Error('register failed');
+
+      // Case-insensitive duplicate is rejected
+      const dup = reg1.register('alice');
+      expect(dup.ok).toBe(false);
+      expect(reg1.checkAvailability('ALICE').available).toBe(false);
+      expect(reg1.checkAvailability('Alice', rEn.user.userId).available).toBe(
+        true,
+      );
+
+      // Simulate full server restart with a fresh UserRegistry instance reading the same file
+      const reg2 = new UserRegistry(storePath);
+      expect(reg2.getUserCount()).toBe(2);
+      expect(reg2.authenticate(rCn.user.token)?.username).toBe('翡冷翠伯爵');
+      expect(reg2.authenticate(rEn.user.token)?.username).toBe('Alice');
+      expect(reg2.register('ALICE').ok).toBe(false);
+
+      // Rename Alice -> Bob immediately frees 'Alice' for another player
+      const renamed = reg2.rename(rEn.user.userId, 'Bob');
+      expect(renamed.ok).toBe(true);
+      expect(reg2.checkAvailability('Alice').available).toBe(true);
+      const claimedOld = reg2.register('Alice');
+      expect(claimedOld.ok).toBe(true);
+
+      // Verify rename & new registration survived a second restart
+      const reg3 = new UserRegistry(storePath);
+      expect(reg3.authenticate(rEn.user.token)?.username).toBe('Bob');
+      expect(reg3.getUserCount()).toBe(3);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks live online presence, supports 1-click auto-room invite (decline & accept), and syncs lobby renames', () => {
+    const manager = new RoomManager({ aiDelayMs: 10 });
+    const c1 = createMockClient('u-c1');
+    const c2 = createMockClient('u-c2');
+    const c3 = createMockClient('u-c3');
+
+    // 1. Users authenticate with unique IDs -> live ONLINE_USERS broadcast
+    manager.handleMessage(c1.conn, {
+      type: 'AUTH_USER',
+      desiredUsername: '翡冷翠甲',
+    });
+    const u1 = c1.last('USER_AUTHED')!.user!;
+    expect(u1.username).toBe('翡冷翠甲');
+
+    // Duplicate registration rejected cleanly
+    manager.handleMessage(c2.conn, {
+      type: 'AUTH_USER',
+      desiredUsername: '翡冷翠甲',
+    });
+    expect(c2.last('USER_ERROR')?.message).toContain('占用');
+
+    manager.handleMessage(c2.conn, {
+      type: 'AUTH_USER',
+      desiredUsername: 'Alice',
+    });
+    const u2 = c2.last('USER_AUTHED')!.user!;
+    expect(c1.last('ONLINE_USERS')?.users.map((u) => u.username)).toEqual(
+      expect.arrayContaining(['Alice', '翡冷翠甲']),
+    );
+    expect(c1.last('ONLINE_USERS')?.users).toHaveLength(2);
+
+    manager.handleMessage(c3.conn, {
+      type: 'AUTH_USER',
+      desiredUsername: 'Watcher',
+    });
+
+    // 2. c1 (not in any room yet!) clicks invite on c2 -> auto-creates room & sends INVITE_RECEIVED
+    manager.handleMessage(c1.conn, {
+      type: 'INVITE_USER',
+      targetUserId: u2.userId,
+      winningPoints: 12,
+      turnTimeLimitSec: 45,
+    });
+    const invSent = c1.last('INVITE_SENT')!;
+    const c1Joined = c1.last('ROOM_JOINED')!;
+    const invRecv = c2.last('INVITE_RECEIVED')!.invite;
+    expect(invSent.roomCode).toBe(c1Joined.room.roomCode);
+    expect(invRecv.roomCode).toBe(c1Joined.room.roomCode);
+    expect(invRecv.fromUsername).toBe('翡冷翠甲');
+    expect(invRecv.winningPoints).toBe(12);
+    expect(invRecv.turnTimeLimitSec).toBe(45);
+
+    // Duplicate invite within cooldown is blocked
+    manager.handleMessage(c1.conn, {
+      type: 'INVITE_USER',
+      targetUserId: u2.userId,
+    });
+    expect(c1.last('ERROR')?.message).toContain('稍候');
+
+    // 3. c2 declines -> c1 notified & cooldown cleared so c1 can re-invite
+    manager.handleMessage(c2.conn, {
+      type: 'RESPOND_INVITE',
+      inviteId: invRecv.inviteId,
+      accept: false,
+    });
+    expect(c1.last('INVITE_RESPONSE')).toEqual({
+      type: 'INVITE_RESPONSE',
+      inviteId: invRecv.inviteId,
+      targetUsername: 'Alice',
+      accepted: false,
+    });
+
+    // 4. c1 re-invites c2 -> c2 accepts -> c2 automatically enters c1's room lobby
+    manager.handleMessage(c1.conn, {
+      type: 'INVITE_USER',
+      targetUserId: u2.userId,
+    });
+    const invRecv2 = c2.last('INVITE_RECEIVED')!.invite;
+    manager.handleMessage(c2.conn, {
+      type: 'RESPOND_INVITE',
+      inviteId: invRecv2.inviteId,
+      accept: true,
+    });
+    expect(c2.last('ROOM_JOINED')?.room.roomCode).toBe(c1Joined.room.roomCode);
+    expect(c1.last('ROOM_UPDATE')?.room.seats.length).toBe(2);
+    expect(c1.last('INVITE_RESPONSE')?.accepted).toBe(true);
+
+    // 5. c1 renames in lobby -> updates both registry, room seat, and ONLINE_USERS
+    manager.handleMessage(c1.conn, {
+      type: 'SET_USERNAME',
+      username: '威尼斯公爵',
+    });
+    expect(c1.last('USER_UPDATED')?.user.username).toBe('威尼斯公爵');
+    expect(c2.last('ROOM_UPDATE')?.room.seats[0].name).toBe('威尼斯公爵');
+    expect(
+      c3.last('ONLINE_USERS')?.users.some((u) => u.username === '威尼斯公爵'),
+    ).toBe(true);
+
+    // 6. Match starts -> online status flips to 'playing', mid-match rename & invites rejected
+    manager.handleMessage(c1.conn, { type: 'START_GAME' });
+    const onlinePlaying = c3.last('ONLINE_USERS')!.users;
+    expect(onlinePlaying.find((u) => u.userId === u1.userId)?.status).toBe(
+      'playing',
+    );
+    expect(onlinePlaying.find((u) => u.userId === u2.userId)?.status).toBe(
+      'playing',
+    );
+
+    manager.handleMessage(c1.conn, { type: 'SET_USERNAME', username: '改名失败' });
+    expect(c1.last('USER_ERROR')?.message).toContain('对局进行中');
+
+    manager.handleMessage(c3.conn, {
+      type: 'INVITE_USER',
+      targetUserId: u2.userId,
+    });
+    expect(c3.last('ERROR')?.message).toContain('正在联机对局中');
+
+    // 7. Disconnect removes user from ONLINE_USERS
+    manager.handleDisconnect(c3.conn);
+    expect(
+      c1.last('ONLINE_USERS')?.users.some((u) => u.username === 'Watcher'),
+    ).toBe(false);
+
+    manager.dispose();
   });
 });

@@ -45,11 +45,7 @@ import {
   useActiveDockImpacts,
 } from './CelebrationOverlay';
 import { GemCutIcon, TabletopCardPlaque } from './GemBadge';
-import {
-  formatLatencyMs,
-  getLatencyDotClass,
-  getLatencyToneClass,
-} from './latencyFormat';
+import { formatLatencyMs, getLatencyToneClass } from './latencyFormat';
 import { OnlineUsersButton } from './OnlineUsersPopover';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
@@ -1663,7 +1659,7 @@ function CameraPresetButton() {
       onClick={cycleCameraPreset}
       title={`切换视角（当前：${CAMERA_LABELS[cameraPreset]}）`}
       aria-label={`切换视角，当前${CAMERA_LABELS[cameraPreset]}`}
-      className={`h-8 pl-2.5 pr-3 rounded-full inline-flex items-center gap-1.5 text-[11.5px] font-medium tracking-wide text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer whitespace-nowrap ${TOOLBAR_BUTTON_MOTION}`}
+      className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer ${TOOLBAR_BUTTON_MOTION}`}
     >
       <Compass
         size={14}
@@ -1671,7 +1667,6 @@ function CameraPresetButton() {
         absoluteStrokeWidth
         className="shrink-0"
       />
-      <span className="hidden xl:inline">{CAMERA_LABELS[cameraPreset]}</span>
     </button>
   );
 }
@@ -1688,7 +1683,6 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
   const game = useGameStore((s) => s.game);
   const connectionMode = useGameStore((s) => s.connectionMode);
   const room = useGameStore((s) => s.room);
-  const localRttMs = useGameStore((s) => s.localRttMs);
   const roomLatencies = useGameStore((s) => s.roomLatencies);
   const voicePeerStates = useGameStore((s) => s.voicePeerStates);
   const voicePeerPrefs = useGameStore((s) => s.voicePeerPrefs);
@@ -1818,22 +1812,6 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
           >
             第{game.round}轮
           </span>
-          {connectionMode === 'remote' && room && (
-            <button
-              type="button"
-              onClick={() => setShowSetupModal(true, 'online')}
-              title={`在线联机房间 ${room.roomCode}，当前延迟 ${formatLatencyMs(localRttMs)}（点击查看房间与全员延迟）`}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#1a2b22]/80 border border-[#5ec294]/40 hover:border-[#8be0b8]/70 text-[10.5px] font-medium tracking-wider text-[#b7efd3] cursor-pointer leading-none transition-colors tabular-nums"
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${getLatencyDotClass(localRttMs)}`}
-              />
-              <span>联机 {room.roomCode}</span>
-              <span className={`font-semibold ${getLatencyToneClass(localRttMs)}`}>
-                {formatLatencyMs(localRttMs)}
-              </span>
-            </button>
-          )}
           {isLocalPassAndPlay && (
             <button
               type="button"
@@ -1845,14 +1823,14 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
                   ? '同机轮换交接已开启（点击切换为即时轮换）'
                   : '同机轮换交接已关闭（点击开启交接遮罩）'
               }
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-medium leading-none cursor-pointer transition-colors ${
+              aria-label="切换同机轮换交接"
+              className={`w-7 h-7 rounded-full inline-flex items-center justify-center border cursor-pointer transition-colors ${
                 localPassHandoffEnabled
                   ? 'bg-[#e2c57a]/16 border-[#d6b873]/45 text-[#f0dca8] hover:bg-[#e2c57a]/24'
                   : 'bg-white/[0.04] border-[#e6d5b2]/[0.14] text-[#b3a895] hover:text-[#f2ead9]'
               }`}
             >
-              <ArrowLeftRight size={10} strokeWidth={1.85} absoluteStrokeWidth />
-              <span>{localPassHandoffEnabled ? '同机轮换' : '即时切换'}</span>
+              <ArrowLeftRight size={12} strokeWidth={1.8} absoluteStrokeWidth />
             </button>
           )}
         </div>
@@ -1914,25 +1892,22 @@ function DesktopTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: number }) {
               onClick={() => setShowSetupModal(true, 'online')}
               title={
                 connectionMode === 'remote' && room
-                  ? `联机房间 ${room.roomCode}`
-                  : '在线联机对战'
+                  ? `房间 ${room.roomCode}（点击查看）`
+                  : '在线联机'
               }
               aria-label="在线联机"
-              className={`h-8 px-2.5 rounded-full inline-flex items-center gap-1.5 text-[11.5px] font-medium tracking-wide cursor-pointer whitespace-nowrap ${TOOLBAR_BUTTON_MOTION} ${
-                connectionMode === 'remote'
+              className={`w-8 h-8 rounded-full inline-flex items-center justify-center cursor-pointer ${TOOLBAR_BUTTON_MOTION} ${
+                connectionMode === 'remote' && room
                   ? 'text-[#9ce8c4] bg-[#1b3629]/55 hover:bg-[#224433]/75'
                   : 'text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08]'
               }`}
             >
               <Globe
-                size={13.5}
+                size={14}
                 strokeWidth={1.65}
                 absoluteStrokeWidth
                 className="shrink-0"
               />
-              <span className="hidden xl:inline">
-                {connectionMode === 'remote' && room ? room.roomCode : '联机'}
-              </span>
             </button>
 
             <button

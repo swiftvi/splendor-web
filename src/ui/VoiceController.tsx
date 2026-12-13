@@ -18,7 +18,7 @@ const BUTTON_MOTION =
  * Appears strictly in online multiplayer rooms, letting each player toggle voice / self-mic,
  * adjust any other online player's volume (0%-100%), or locally mute any specific player.
  */
-export function VoiceControllerButton() {
+export function VoiceControllerButton({ compact = false }: { compact?: boolean }) {
   const connectionMode = useGameStore((s) => s.connectionMode);
   const room = useGameStore((s) => s.room);
   const localSeatIndex = useGameStore((s) => s.localSeatIndex);
@@ -93,7 +93,9 @@ export function VoiceControllerButton() {
           }
           aria-label={voiceSelfMuted ? '开启我的麦克风' : '关闭我的麦克风'}
           aria-pressed={!voiceSelfMuted}
-          className={`relative w-8 h-8 rounded-full inline-flex items-center justify-center cursor-pointer ${BUTTON_MOTION} ${
+          className={`relative ${
+            compact ? 'w-[26px] h-[26px]' : 'w-8 h-8'
+          } rounded-full inline-flex items-center justify-center cursor-pointer ${BUTTON_MOTION} ${
             voiceSelfMuted
               ? 'bg-[#8f1d32]/38 text-[#f4b8c1] hover:bg-[#8f1d32]/52'
               : isSelfSpeaking
@@ -121,8 +123,16 @@ export function VoiceControllerButton() {
         aria-label="联机语音控制"
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`relative h-8 rounded-full inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${BUTTON_MOTION} ${
-          activeVoiceCount > 0 ? 'px-2' : 'w-8'
+        className={`relative ${
+          compact ? 'h-[26px]' : 'h-8'
+        } rounded-full inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${BUTTON_MOTION} ${
+          activeVoiceCount > 0
+            ? compact
+              ? 'px-1.5'
+              : 'px-2'
+            : compact
+              ? 'w-[26px]'
+              : 'w-8'
         } ${
           open
             ? 'bg-white/[0.12] text-[#f4dfa4]'
@@ -224,9 +234,6 @@ export function VoiceControllerButton() {
                   <span className="font-display text-[13px] font-bold tracking-[0.08em] text-[#f3ead8] leading-none">
                     联机语音
                   </span>
-                  <span className="text-[9.5px] px-1.5 py-[1px] rounded-full bg-white/[0.06] border border-[#d6b873]/25 text-[#c8b894] leading-tight">
-                    服务器中转
-                  </span>
                 </div>
 
                 {voiceJoined ? (
@@ -265,12 +272,12 @@ export function VoiceControllerButton() {
                     />
                     <span className="text-[11.5px] font-medium text-[#efe6d4] truncate">
                       {voiceListenOnly
-                        ? '仅收听模式'
+                        ? '仅收听'
                         : voiceSelfMuted
-                          ? '我的麦克风已闭麦'
+                          ? '已闭麦'
                           : isSelfSpeaking
-                            ? '正在说话'
-                            : '麦克风已开启'}
+                            ? '说话中'
+                            : '已开麦'}
                     </span>
                   </div>
                   <button
@@ -316,8 +323,8 @@ export function VoiceControllerButton() {
               {/* Per-player volume & local mute mixer */}
               <div className="hud-tray-recess p-2.5 flex flex-col gap-3">
                 {otherHumanSeats.length === 0 ? (
-                  <div className="py-2 text-center text-[11.5px] text-[#a99e8a]">
-                    等待其他真人玩家加入房间后可单独调节音量
+                  <div className="py-3.5 text-center text-[11.5px] text-[#a99e8a]">
+                    暂无其他玩家
                   </div>
                 ) : (
                   otherHumanSeats.map((seat) => {

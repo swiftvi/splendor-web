@@ -82,7 +82,7 @@ export function QualityControllerButton({ compact = false }: { compact?: boolean
         aria-expanded={open}
         title={`画质设置：${TIER_BADGE[profile.tier]} (${renderW}x${renderH})`}
         className={`${
-          compact ? 'w-7 h-7' : 'w-8 h-8'
+          compact ? 'w-[26px] h-[26px]' : 'w-8 h-8'
         } rounded-full inline-flex items-center justify-center cursor-pointer transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.94] [-webkit-tap-highlight-color:transparent] ${
           open || profile.tier === 'ultra'
             ? 'text-[#f0d58c] bg-[#e2c57a]/[0.12]'

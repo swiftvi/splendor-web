@@ -150,7 +150,7 @@ function BrassFaderRow({
  * Compact 45-degree hammered antique-brass & ebony-velvet Audio Controller
  * featuring only Background Music & Tabletop SFX channels.
  */
-export function AudioControllerButton() {
+export function AudioControllerButton({ compact = false }: { compact?: boolean }) {
   const bgmVolume = useGameStore((s) => s.bgmVolume);
   const sfxVolume = useGameStore((s) => s.sfxVolume);
   const bgmEnabled = useGameStore((s) => s.bgmEnabled);
@@ -210,7 +210,9 @@ export function AudioControllerButton() {
         aria-label="音量与音效控制"
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`relative w-8 h-8 rounded-full inline-flex items-center justify-center cursor-pointer ${BUTTON_MOTION} ${
+        className={`relative ${
+          compact ? 'w-[26px] h-[26px]' : 'w-8 h-8'
+        } rounded-full inline-flex items-center justify-center cursor-pointer ${BUTTON_MOTION} ${
           open
             ? 'bg-white/[0.12] text-[#f4dfa4]'
             : allSilenced

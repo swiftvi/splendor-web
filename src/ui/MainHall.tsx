@@ -115,8 +115,8 @@ function WelcomeNameCard() {
         </h2>
         <p className="mt-1.5 text-[12px] text-[#bdb29c] leading-relaxed">
           {pendingInviteCode
-            ? `已收到房间 ${pendingInviteCode} 的邀请，起个唯一 ID 后将直接为你入座`
-            : '中英文、数字皆可，全服唯一保留，进入后随时可以修改'}
+            ? `房间 ${pendingInviteCode}，起名后即刻入座`
+            : '中英文皆可，全服唯一，随时可改'}
         </p>
       </div>
 
@@ -186,9 +186,7 @@ function WelcomeNameCard() {
           className={`w-full py-2.5 rounded-[11px] bg-[#e2c57a] hover:bg-[#ecd496] disabled:opacity-40 border border-[#f5e3b2]/65 text-[#171209] text-[13.5px] font-bold tracking-[0.08em] inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed ${HALL_BTN_MOTION}`}
         >
           <Gem size={14.5} strokeWidth={1.9} absoluteStrokeWidth />
-          <span>
-            {pendingInviteCode ? '确立名号并进入房间' : '确立名号，步入会堂'}
-          </span>
+          <span>{pendingInviteCode ? '进入房间' : '进入游戏'}</span>
         </button>
       </div>
     </div>
@@ -218,7 +216,6 @@ export function MainHall() {
   const otherOnlineUsers = onlineUsers.filter(
     (u) => u.userId !== userProfile?.userId,
   );
-  const idleOthers = otherOnlineUsers.filter((u) => u.status === 'idle');
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col">
@@ -234,13 +231,10 @@ export function MainHall() {
 
       {/* Minimalist Top Bar: Brand + Collapsed Online Users Pill + Controls */}
       <header className="relative z-30 pointer-events-none px-3.5 sm:px-5 pt-2.5 pb-3 flex items-center justify-between gap-2">
-        <div className="pointer-events-auto flex items-center gap-2.5 select-none">
+        <div className="pointer-events-auto flex items-center select-none">
           <h1 className="font-display text-[16px] sm:text-[17px] font-semibold tracking-[0.22em] text-[#f4ecdc] leading-none [text-shadow:0_2px_12px_rgba(0,0,0,0.85)]">
             SPLENDOR
           </h1>
-          <span className="hidden sm:inline text-[11px] tracking-[0.14em] text-[#d6b873]/75">
-            璀璨宝石
-          </span>
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
@@ -258,14 +252,14 @@ export function MainHall() {
             }`}
           >
             <QualityControllerButton compact={isMobilePortrait} />
-            <AudioControllerButton />
+            <AudioControllerButton compact={isMobilePortrait} />
             <button
               type="button"
               onClick={() => setShowRulesModal(true)}
               title="规则手册"
               aria-label="规则手册"
               className={`${
-                isMobilePortrait ? 'w-7 h-7' : 'w-8 h-8'
+                isMobilePortrait ? 'w-[26px] h-[26px]' : 'w-8 h-8'
               } rounded-full inline-flex items-center justify-center text-[#cfc5b2] hover:text-[#f6efe0] hover:bg-white/[0.08] cursor-pointer ${HALL_BTN_MOTION}`}
             >
               <BookOpen
@@ -308,28 +302,32 @@ export function MainHall() {
               className="pointer-events-none absolute bottom-2.5 right-2.5 w-3 h-3 border-b border-r border-[#d6b873]/48"
             />
 
-            {/* Header & Personalized Greeting */}
+            {/* Header & Identity Pill */}
             <div className="text-center mb-5">
               <div className="font-display text-[26px] sm:text-[28px] font-bold tracking-[0.2em] text-[#f8efd9] leading-none [text-shadow:0_2px_14px_rgba(228,197,126,0.3)]">
                 SPLENDOR
               </div>
-              <div className="mt-2.5 flex items-center justify-center gap-1.5 text-[12.5px] text-[#d6cbb7]">
-                <span>欢迎归来，</span>
+              <div className="mt-3 flex items-center justify-center">
                 <button
                   type="button"
                   onClick={() => setShowOnlineUsersPanel(true)}
-                  title="点击查看在线玩家或修改唯一 ID"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[#e2c57a]/14 hover:bg-[#e2c57a]/22 border border-[#d6b873]/40 text-[#fae7b2] font-semibold cursor-pointer transition-colors"
+                  title="查看在线玩家或修改唯一 ID"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#e2c57a]/12 hover:bg-[#e2c57a]/22 border border-[#d6b873]/38 text-[12.5px] text-[#fae7b2] font-semibold cursor-pointer transition-colors"
                 >
-                  <span className="max-w-[160px] truncate">
+                  <span className="max-w-[180px] truncate">
                     {userProfile.username}
                   </span>
-                  <Edit3 size={10.5} strokeWidth={1.85} absoluteStrokeWidth />
+                  <Edit3
+                    size={11}
+                    strokeWidth={1.85}
+                    absoluteStrokeWidth
+                    className="opacity-75"
+                  />
                 </button>
               </div>
             </div>
 
-            {/* Live Online Players Quick Strip (opens collapsed OnlineUsersPopover) */}
+            {/* Live Online Players Quick Strip */}
             <button
               type="button"
               data-hall-online-strip="true"
@@ -338,28 +336,28 @@ export function MainHall() {
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="w-2 h-2 rounded-full bg-[#45d490] shadow-[0_0_8px_rgba(69,212,144,0.85)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[12px] font-semibold text-[#d9f5e6] truncate">
-                    {idleOthers.length > 0
-                      ? `当前 ${onlineUsers.length} 位玩家在线（${idleOthers.length} 位空闲可邀）`
-                      : `当前 ${Math.max(1, onlineUsers.length)} 位玩家在线`}
-                  </div>
-                  <div className="text-[10.5px] text-[#9ecab5] truncate">
-                    {otherOnlineUsers.length > 0
-                      ? otherOnlineUsers
-                          .slice(0, 3)
-                          .map((u) => u.username)
-                          .join('、') +
-                        (otherOnlineUsers.length > 3 ? ' 等' : '')
-                      : '点击查看在线玩家或修改你的唯一 ID'}
-                  </div>
-                </div>
+                <Users
+                  size={13}
+                  strokeWidth={1.9}
+                  className="text-[#8de5bb] shrink-0"
+                />
+                <span className="text-[12.5px] font-semibold text-[#d9f5e6] tabular-nums shrink-0">
+                  {Math.max(1, onlineUsers.length)}
+                </span>
+                {otherOnlineUsers.length > 0 && (
+                  <span className="text-[11.5px] text-[#9ecab5] truncate">
+                    {otherOnlineUsers
+                      .slice(0, 3)
+                      .map((u) => u.username)
+                      .join('、')}
+                    {otherOnlineUsers.length > 3 ? ' 等' : ''}
+                  </span>
+                )}
               </div>
-              <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#9be7c2] shrink-0">
-                <Users size={12} strokeWidth={1.9} />
-                <span>{idleOthers.length > 0 ? '去邀请' : '查看'}</span>
-                <ChevronRight size={13} />
-              </span>
+              <ChevronRight
+                size={14}
+                className="text-[#9be7c2] shrink-0"
+              />
             </button>
 
             {/* Primary Mode Launchers */}
@@ -380,10 +378,10 @@ export function MainHall() {
                   </span>
                   <div className="min-w-0">
                     <div className="text-[14px] font-bold tracking-wide leading-tight">
-                      在线联机对战
+                      在线联机
                     </div>
                     <div className="text-[11px] text-[#3a2c12] mt-0.5 truncate">
-                      一键邀请在线好友、创建房间或输入房间号加入
+                      创建房间或邀请在线好友
                     </div>
                   </div>
                 </div>
@@ -407,7 +405,7 @@ export function MainHall() {
                     <span>人机对弈</span>
                   </div>
                   <div className="text-[10.5px] text-[#a99e8a] mt-1 leading-snug">
-                    挑战 1 至 3 位 AI 商匠
+                    1 至 3 位 AI
                   </div>
                 </button>
 
@@ -427,7 +425,7 @@ export function MainHall() {
                     <span>同机轮换</span>
                   </div>
                   <div className="text-[10.5px] text-[#a99e8a] mt-1 leading-snug">
-                    2 至 4 人共用一台设备
+                    2 至 4 人同屏
                   </div>
                 </button>
               </div>

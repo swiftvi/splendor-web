@@ -40,11 +40,7 @@ import { OnlineUsersButton } from './OnlineUsersPopover';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 import { VoiceControllerButton } from './VoiceController';
-import {
-  formatLatencyMs,
-  getLatencyDotClass,
-  getLatencyToneClass,
-} from './latencyFormat';
+import { formatLatencyMs, getLatencyToneClass } from './latencyFormat';
 
 const MOBILE_BTN_MOTION =
   'transition-[background-color,color,transform,border-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.93] [-webkit-tap-highlight-color:transparent]';
@@ -124,7 +120,7 @@ function MobileCameraButton({ compact = false }: { compact?: boolean }) {
       title={`切换视角（当前：${CAMERA_SHORT_LABELS[cameraPreset]}）`}
       aria-label={`切换视角，当前${CAMERA_SHORT_LABELS[cameraPreset]}`}
       className={`${
-        compact ? 'w-7 h-7' : 'w-8 h-8'
+        compact ? 'w-[26px] h-[26px]' : 'w-8 h-8'
       } rounded-full inline-flex items-center justify-center text-[#cfc5b2] active:text-[#f6efe0] active:bg-white/[0.12] cursor-pointer ${MOBILE_BTN_MOTION}`}
     >
       <Compass size={compact ? 13.5 : 14.5} strokeWidth={1.7} absoluteStrokeWidth />
@@ -360,7 +356,6 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
   const game = useGameStore((s) => s.game);
   const connectionMode = useGameStore((s) => s.connectionMode);
   const room = useGameStore((s) => s.room);
-  const localRttMs = useGameStore((s) => s.localRttMs);
   const roomLatencies = useGameStore((s) => s.roomLatencies);
   const isLocalPassAndPlay = useGameStore(selectIsLocalPassAndPlay);
   const localPassHandoffEnabled = useGameStore((s) => s.localPassHandoffEnabled);
@@ -415,16 +410,6 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
           <span className="text-[10.5px] font-medium text-[#d6cbb7]/75 tabular-nums">
             第{game.round}轮
           </span>
-          {connectionMode === 'remote' && room && (
-            <button
-              type="button"
-              onClick={() => setShowSetupModal(true, 'online')}
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full bg-[#1a2b22]/90 border border-[#5ec294]/45 text-[10px] text-[#b7efd3] tabular-nums cursor-pointer"
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${getLatencyDotClass(localRttMs)}`} />
-              <span>{room.roomCode}</span>
-            </button>
-          )}
         </div>
 
         {/* Center: Compact single-row opponent pills */}
@@ -445,15 +430,15 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
 
         {/* Right: Ultra-slim icon pill */}
         <div className="pointer-events-auto relative shrink-0 flex items-center gap-1">
-          <OnlineUsersButton compact />
+          <OnlineUsersButton compact showLatency />
           <nav
             aria-label="桌面控制"
             className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
           >
             <MobileCameraButton compact />
             <QualityControllerButton compact />
-            <AudioControllerButton />
-            <VoiceControllerButton />
+            <AudioControllerButton compact />
+            <VoiceControllerButton compact />
             <button
               type="button"
               onClick={() => setShowSetupModal(true, 'online')}
@@ -506,15 +491,12 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
       }}
       className="fixed top-0 left-0 right-0 z-20 pointer-events-none flex flex-col gap-1.5"
     >
-      {/* Row 1: Brand + Goal + Compact Controls */}
-      <div className="flex items-center justify-between gap-2 w-full">
-        <div className="pointer-events-auto flex items-center gap-1.5 min-w-0">
-          <h1 className="font-display text-[13px] font-bold tracking-[0.14em] text-[#f2ead9] leading-none shrink-0">
-            SPLENDOR
-          </h1>
+      {/* Row 1: Compact Goal + Round (left) & Online Pill + Uniform Icon Bar (right) */}
+      <div className="flex items-center justify-between gap-1.5 w-full">
+        <div className="pointer-events-auto flex items-center gap-1.5 min-w-0 shrink-0">
           <span
             aria-label={`目标 ${game.winningPoints} 分`}
-            className={`inline-flex items-center gap-1 h-[24px] px-2 rounded-full border tabular-nums leading-none shrink-0 ${
+            className={`inline-flex items-center gap-1 h-[26px] px-2 rounded-full border tabular-nums leading-none shrink-0 ${
               game.finalRound
                 ? 'bg-[#4a141e]/95 border-[#eb93a0]/75 text-[#ffe6ea]'
                 : 'bg-[#2e2212]/96 border-[#ebc978]/72 text-[#f7e5b0]'
@@ -524,21 +506,10 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
             <span className="font-display text-[13px] font-extrabold text-[#fff4c9]">
               {game.winningPoints}
             </span>
-            <span className="text-[9.5px] text-[#e9cf8d]">分</span>
           </span>
           <span className="text-[10.5px] font-medium text-[#d6cbb7]/72 tabular-nums shrink-0">
             第{game.round}轮
           </span>
-          {connectionMode === 'remote' && room && (
-            <button
-              type="button"
-              onClick={() => setShowSetupModal(true, 'online')}
-              className="inline-flex items-center gap-1 h-[22px] px-1.5 rounded-full bg-[#1a2b22]/90 border border-[#5ec294]/45 text-[9.5px] text-[#b7efd3] tabular-nums cursor-pointer shrink-0"
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${getLatencyDotClass(localRttMs)}`} />
-              <span>{room.roomCode}</span>
-            </button>
-          )}
           {isLocalPassAndPlay && (
             <button
               type="button"
@@ -552,50 +523,42 @@ export function MobileTopBar({ primaryPlayerIndex }: { primaryPlayerIndex: numbe
         </div>
 
         <div className="pointer-events-auto relative shrink-0 flex items-center gap-1">
-          <OnlineUsersButton compact />
+          <OnlineUsersButton compact showLatency={false} />
           <nav
             aria-label="桌面控制"
-            className="hud-glass rounded-full p-0.5 flex items-center gap-0.5"
+            className="hud-glass rounded-full p-0.5 flex items-center gap-[1px]"
           >
             <MobileCameraButton compact />
             <QualityControllerButton compact />
-            <AudioControllerButton />
-            <VoiceControllerButton />
+            <AudioControllerButton compact />
+            <VoiceControllerButton compact />
             <button
               type="button"
               onClick={() => setShowSetupModal(true, 'online')}
               aria-label="在线联机"
-              className={`w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer ${MOBILE_BTN_MOTION} ${
+              className={`w-[26px] h-[26px] rounded-full inline-flex items-center justify-center cursor-pointer ${MOBILE_BTN_MOTION} ${
                 connectionMode === 'remote'
                   ? 'text-[#9ce8c4] bg-[#1b3629]/60'
                   : 'text-[#cfc5b2]'
               }`}
             >
-              <Globe size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
+              <Globe size={13} strokeWidth={1.7} absoluteStrokeWidth />
             </button>
             <button
               type="button"
               onClick={() => setShowRulesModal(true)}
               aria-label="规则手册"
-              className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
+              className={`w-[26px] h-[26px] rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
             >
-              <BookOpen size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowSetupModal(true, 'local')}
-              aria-label="开始新局"
-              className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#e2c57a] cursor-pointer ${MOBILE_BTN_MOTION}`}
-            >
-              <RotateCcw size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
+              <BookOpen size={13} strokeWidth={1.7} absoluteStrokeWidth />
             </button>
             <button
               type="button"
               onClick={returnToMainHall}
               aria-label="返回主厅"
-              className={`w-7 h-7 rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
+              className={`w-[26px] h-[26px] rounded-full inline-flex items-center justify-center text-[#cfc5b2] cursor-pointer ${MOBILE_BTN_MOTION}`}
             >
-              <Home size={13.5} strokeWidth={1.7} absoluteStrokeWidth />
+              <Home size={13} strokeWidth={1.7} absoluteStrokeWidth />
             </button>
           </nav>
         </div>

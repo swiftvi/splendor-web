@@ -14,6 +14,11 @@ import {
 } from '../transport/multiplayerProtocol';
 import { useGameStore } from '../store/useGameStore';
 import { pickRandomNickname } from '../utils/nicknames';
+import {
+  formatLatencyMs,
+  getLatencyDotClass,
+  getLatencyToneClass,
+} from './latencyFormat';
 
 const BTN_MOTION =
   'transition-[background-color,border-color,color,transform,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] enabled:active:scale-[0.96] [-webkit-tap-highlight-color:transparent]';
@@ -25,32 +30,49 @@ const BTN_MOTION =
 export function OnlineUsersButton({
   compact = false,
   showName = false,
+  showLatency = !compact,
 }: {
   compact?: boolean;
   showName?: boolean;
+  showLatency?: boolean;
 }) {
   const onlineUsers = useGameStore((s) => s.onlineUsers);
   const wsConnected = useGameStore((s) => s.wsConnected);
   const userProfile = useGameStore((s) => s.userProfile);
+  const connectionMode = useGameStore((s) => s.connectionMode);
+  const room = useGameStore((s) => s.room);
+  const localRttMs = useGameStore((s) => s.localRttMs);
   const showPanel = useGameStore((s) => s.showOnlineUsersPanel);
   const setShowPanel = useGameStore((s) => s.setShowOnlineUsersPanel);
 
   const count = onlineUsers.length;
+  const hasLiveLatency =
+    showLatency &&
+    connectionMode === 'remote' &&
+    room !== null &&
+    localRttMs !== null &&
+    Number.isFinite(localRttMs);
+
+  const dotClass = hasLiveLatency
+    ? `${getLatencyDotClass(localRttMs)} shadow-[0_0_8px_rgba(69,212,144,0.65)]`
+    : wsConnected
+      ? 'bg-[#45d490] shadow-[0_0_8px_rgba(69,212,144,0.85)]'
+      : 'bg-[#948a78]';
+
+  const titleParts: string[] = [`在线 ${count} 人`];
+  if (hasLiveLatency) titleParts.push(`延迟 ${formatLatencyMs(localRttMs)}`);
+  if (userProfile) titleParts.push(`ID：${userProfile.username}`);
 
   return (
     <button
       type="button"
       data-online-users-trigger="true"
-      aria-label={`在线玩家 ${count} 人`}
+      aria-label={`在线玩家 ${count} 人${hasLiveLatency ? `，延迟 ${formatLatencyMs(localRttMs)}` : ''}`}
       aria-expanded={showPanel}
-      title={
-        userProfile
-          ? `我的唯一 ID：${userProfile.username}（点击查看在线玩家或改名）`
-          : '查看在线玩家'
-      }
+      title={titleParts.join(' / ')}
       onClick={() => setShowPanel(!showPanel)}
       className={`inline-flex items-center gap-1.5 rounded-full border cursor-pointer select-none whitespace-nowrap ${BTN_MOTION} ${
-        compact ? 'h-7 px-2 text-[10.5px]' : 'h-8 px-2.5 text-[11.5px]'
+        compact ? 'h-7 px-2 text-[10.5px]' : 'h-8 px-3 text-[11.5px]'
       } ${
         showPanel
           ? 'bg-[#2a2114]/96 border-[#e8c673]/78 text-[#fff1c6] shadow-[0_0_14px_rgba(232,198,115,0.28)]'
@@ -59,11 +81,7 @@ export function OnlineUsersButton({
     >
       <span
         aria-hidden="true"
-        className={`w-2 h-2 rounded-full shrink-0 ${
-          wsConnected
-            ? 'bg-[#45d490] shadow-[0_0_8px_rgba(69,212,144,0.85)]'
-            : 'bg-[#948a78]'
-        }`}
+        className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`}
       />
       <Users
         size={compact ? 11.5 : 13}
@@ -71,9 +89,21 @@ export function OnlineUsersButton({
         absoluteStrokeWidth
         className="shrink-0 text-[#8de5bb]"
       />
-      <span className="font-semibold tabular-nums">
-        {compact ? count : `在线 ${count}`}
-      </span>
+      <span className="font-semibold tabular-nums">{count}</span>
+      {hasLiveLatency && (
+        <>
+          <span
+            aria-hidden="true"
+            className="w-px h-3 bg-[#e6d5b2]/22 shrink-0"
+          />
+          <span
+            data-online-pill-latency="true"
+            className={`font-semibold tabular-nums ${getLatencyToneClass(localRttMs)}`}
+          >
+            {formatLatencyMs(localRttMs)}
+          </span>
+        </>
+      )}
       {showName && userProfile && (
         <>
           <span
@@ -212,10 +242,10 @@ export function OnlineUsersPopover() {
               }`}
             />
             <h2 className="font-display text-[14px] font-bold tracking-[0.06em] text-[#f5ecd9] truncate">
-              在线商会
+              在线玩家
             </h2>
             <span className="px-1.5 py-0.5 rounded-full bg-white/[0.06] border border-[#e6d5b2]/[0.12] text-[10.5px] font-semibold text-[#c9bfa9] tabular-nums shrink-0">
-              {onlineUsers.length} 人在线
+              {onlineUsers.length}
             </span>
           </div>
           <button
@@ -231,14 +261,16 @@ export function OnlineUsersPopover() {
         {/* My Unique Profile Card */}
         {userProfile && (
           <div className="px-4 py-3 border-b border-[#e6d5b2]/[0.10] bg-black/22 shrink-0">
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <span className="text-[11px] font-medium text-[#a99e8a]">
-                我的唯一 ID（持久保留，随时可改）
-              </span>
-              {!editingName && (
+            {!editingName ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[15px] font-bold text-[#fbecc0] truncate">
+                  {userProfile.username}
+                </span>
                 <button
                   type="button"
+                  data-online-rename-btn="true"
                   disabled={isInPlayingMatch}
+                  aria-label="修改我的唯一 ID"
                   title={
                     isInPlayingMatch
                       ? '对局进行中暂无法修改 ID'
@@ -249,22 +281,10 @@ export function OnlineUsersPopover() {
                     setDraftName(userProfile.username);
                     setEditingName(true);
                   }}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] border text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${BTN_MOTION} bg-white/[0.05] hover:bg-[#e2c57a]/16 border-[#e6d5b2]/[0.16] hover:border-[#d6b873]/55 text-[#e6d5b2]`}
+                  className={`w-7 h-7 rounded-full border inline-flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${BTN_MOTION} bg-white/[0.05] hover:bg-[#e2c57a]/16 border-[#e6d5b2]/[0.16] hover:border-[#d6b873]/55 text-[#e6d5b2]`}
                 >
-                  <Edit3 size={10.5} strokeWidth={1.85} absoluteStrokeWidth />
-                  <span>改名</span>
+                  <Edit3 size={12.5} strokeWidth={1.85} absoluteStrokeWidth />
                 </button>
-              )}
-            </div>
-
-            {!editingName ? (
-              <div className="flex items-center gap-2">
-                <span className="text-[15px] font-bold text-[#fbecc0] truncate">
-                  {userProfile.username}
-                </span>
-                <span className="px-1.5 py-0.5 rounded-[4px] bg-[#e2c57a]/18 border border-[#e2c57a]/42 text-[10px] font-semibold text-[#f3dc98] shrink-0">
-                  你
-                </span>
               </div>
             ) : (
               <div className="space-y-2">
@@ -283,7 +303,7 @@ export function OnlineUsersPopover() {
                       if (e.key === 'Enter') handleSaveRename();
                       if (e.key === 'Escape') setEditingName(false);
                     }}
-                    placeholder="中英文皆可，1 至 14 字"
+                    placeholder="1 至 14 字，中英文皆可"
                     className="flex-1 min-w-0 bg-transparent text-[13px] font-medium text-[#f6efe0] placeholder:text-[#7c7364] outline-none"
                   />
                   <button
@@ -317,8 +337,8 @@ export function OnlineUsersPopover() {
                     }`}
                   >
                     {activeCheck.available
-                      ? '该 ID 可用，保存后旧 ID 将立即释放'
-                      : activeCheck.reason ?? '该 ID 已被占用'}
+                      ? '可用'
+                      : activeCheck.reason ?? '已被占用'}
                   </p>
                 ) : null}
 
@@ -349,20 +369,15 @@ export function OnlineUsersPopover() {
         )}
 
         {/* Live Online Players Roster */}
-        <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-1.5">
+        <div className="flex-1 overflow-y-auto px-3 py-3 space-y-1.5">
           {otherUsers.length === 0 ? (
-            <div className="py-8 px-4 text-center space-y-1.5">
+            <div className="py-8 px-4 text-center space-y-2">
               <Users
-                size={22}
+                size={20}
                 strokeWidth={1.5}
-                className="mx-auto text-[#a99e8a]/55"
+                className="mx-auto text-[#a99e8a]/50"
               />
-              <p className="text-[12.5px] font-medium text-[#cfc5b2]">
-                当前暂无其他在线玩家
-              </p>
-              <p className="text-[11px] text-[#8d8372] leading-relaxed">
-                把网址发给朋友，对方打开后就会立刻出现在这里，点一下即可邀请开局
-              </p>
+              <p className="text-[12px] text-[#a99e8a]">暂无其他在线玩家</p>
             </div>
           ) : (
             otherUsers.map((u) => {
@@ -398,47 +413,41 @@ export function OnlineUsersPopover() {
                 <div
                   key={u.userId}
                   data-online-user-id={u.userId}
-                  className="px-2.5 py-2 rounded-[9px] bg-black/28 border border-[#e6d5b2]/[0.09] hover:border-[#d6b873]/30 flex items-center justify-between gap-2 transition-colors"
+                  className="px-3 py-2.5 rounded-[9px] bg-black/28 border border-[#e6d5b2]/[0.09] hover:border-[#d6b873]/30 flex items-center justify-between gap-2 transition-colors"
                 >
                   <div className="min-w-0 flex items-center gap-2">
                     <span
                       aria-hidden="true"
                       className={`w-2 h-2 rounded-full shrink-0 ${
-                        u.status === 'idle'
+                        u.status === 'idle' || isInMyRoom
                           ? 'bg-[#45d490] shadow-[0_0_6px_rgba(69,212,144,0.75)]'
                           : u.status === 'lobby'
                             ? 'bg-[#e6c26b] shadow-[0_0_6px_rgba(230,194,107,0.6)]'
                             : 'bg-[#8d8372]'
                       }`}
                     />
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold text-[#f3ead8] truncate">
-                        {u.username}
-                      </div>
-                      <div className="text-[10.5px] text-[#9c927f] leading-tight">
-                        {isInMyRoom
-                          ? '已在你的房间内'
-                          : u.status === 'idle'
-                            ? '空闲，可邀请对弈'
-                            : u.status === 'lobby'
-                              ? `组队中 ${u.roomSeatCount ?? 1}/${u.roomMaxPlayers ?? 4}`
-                              : '联机对局中'}
-                      </div>
-                    </div>
+                    <span className="text-[13px] font-semibold text-[#f3ead8] truncate">
+                      {u.username}
+                    </span>
+                    {!isInMyRoom && u.status === 'lobby' && (
+                      <span className="text-[10.5px] text-[#cbb88b] tabular-nums shrink-0">
+                        {u.roomSeatCount ?? 1}/{u.roomMaxPlayers ?? 4}
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {isInMyRoom ? (
-                      <span className="px-2 py-1 rounded-[6px] bg-[#1b3629]/70 border border-[#5ec294]/38 text-[10.5px] font-medium text-[#9ce8c4]">
+                      <span className="px-2 py-0.5 rounded-[6px] bg-[#1b3629]/70 border border-[#5ec294]/38 text-[10.5px] font-medium text-[#9ce8c4]">
                         同房
                       </span>
                     ) : u.status === 'playing' ? (
-                      <span className="px-2 py-1 rounded-[6px] bg-white/[0.04] border border-white/[0.08] text-[10.5px] text-[#8d8372]">
+                      <span className="px-2 py-0.5 rounded-[6px] bg-white/[0.04] border border-white/[0.08] text-[10.5px] text-[#8d8372]">
                         对局中
                       </span>
                     ) : cooldownSec > 0 ? (
-                      <span className="px-2 py-1 rounded-[6px] bg-[#e2c57a]/14 border border-[#d6b873]/38 text-[10.5px] font-semibold text-[#edd593] tabular-nums">
-                        已邀请 {cooldownSec}s
+                      <span className="px-2 py-0.5 rounded-[6px] bg-[#e2c57a]/14 border border-[#d6b873]/38 text-[10.5px] font-semibold text-[#edd593] tabular-nums">
+                        {cooldownSec}s
                       </span>
                     ) : (
                       <>
@@ -466,7 +475,7 @@ export function OnlineUsersPopover() {
                             className={`h-7 px-2.5 rounded-[7px] bg-[#e2c57a] hover:bg-[#ecd496] border border-[#f5e3b2]/60 text-[#171209] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${BTN_MOTION}`}
                           >
                             <Send size={10.5} strokeWidth={2.1} />
-                            <span>{room ? '邀入房' : '邀请'}</span>
+                            <span>邀请</span>
                           </button>
                         )}
                       </>

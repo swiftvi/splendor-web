@@ -1122,7 +1122,7 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
       <div
         data-player-seat={player.id}
         data-seat-edge="bottom"
-        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[1040px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
+        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-fit pl-5 pr-6 sm:pl-6 sm:pr-7 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[1120px]:scale-[0.94] max-[1000px]:scale-[0.86] max-[860px]:scale-[0.78] max-[740px]:scale-[0.7] origin-bottom"
       >
         {/* Sculpted chamfered dark-ebony & hammered-brass architectural stage */}
         <StageArchitecturalFrame active={isMyTurn} turnCueSeq={turnCueSeq} />

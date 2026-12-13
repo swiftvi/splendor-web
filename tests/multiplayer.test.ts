@@ -770,4 +770,132 @@ describe('RoomManager multiplayer server & low-latency delta sync', () => {
 
     manager.dispose();
   });
+
+  it('supports host toggling & tuning per-turn thinking timer, preserves remainingMs on reconnect, and auto-acts on timeout', () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new RoomManager({ aiDelayMs: 10 });
+      const host = createMockClient('t1');
+      const guest = createMockClient('t2');
+
+      // 1. Default thinking timer is 60s; host can turn it OFF (null) or tune duration in lobby
+      manager.handleMessage(host.conn, { type: 'CREATE_ROOM', name: '房主' });
+      const joinedHost = host.last('ROOM_JOINED')!;
+      expect(joinedHost.room.turnTimeLimitSec).toBe(60);
+      const roomCode = joinedHost.room.roomCode;
+
+      manager.handleMessage(guest.conn, {
+        type: 'JOIN_ROOM',
+        roomCode,
+        name: '访客',
+      });
+      const guestToken = guest.last('ROOM_JOINED')!.seatToken;
+
+      // Guest cannot change turnTimeLimitSec
+      manager.handleMessage(guest.conn, {
+        type: 'UPDATE_ROOM_SETTINGS',
+        turnTimeLimitSec: 30,
+      });
+      expect(guest.last('ERROR')?.message).toContain('房主');
+
+      // Host turns thinking timer OFF (null) -> synced live to guest
+      manager.handleMessage(host.conn, {
+        type: 'UPDATE_ROOM_SETTINGS',
+        turnTimeLimitSec: null,
+      });
+      expect(guest.last('ROOM_UPDATE')?.room.turnTimeLimitSec).toBeNull();
+
+      // Host re-enables and sets 15s -> synced live to guest
+      manager.handleMessage(host.conn, {
+        type: 'UPDATE_ROOM_SETTINGS',
+        turnTimeLimitSec: 15,
+      });
+      expect(guest.last('ROOM_UPDATE')?.room.turnTimeLimitSec).toBe(15);
+
+      // 2. Start match -> initial GAME_STATE carries skew-immune 15000ms turnTimer for Seat 0
+      manager.handleMessage(host.conn, { type: 'START_GAME' });
+      const startStateMsg = host.last('GAME_STATE')!;
+      expect(startStateMsg.turnTimer).toEqual({
+        limitMs: 15_000,
+        remainingMs: 15_000,
+        seatIndex: 0,
+        seq: 0,
+      });
+
+      const seat0Id = startStateMsg.game.players[0].id;
+      const seat1Client = seat0Id === 'p1' ? guest : host;
+
+      // 3. Advance 6 seconds and reconnect guest -> receives exact ~9000ms remainingMs
+      vi.advanceTimersByTime(6_000);
+      manager.handleDisconnect(guest.conn);
+      const guestRe = createMockClient('t2-re');
+      manager.handleMessage(guestRe.conn, {
+        type: 'JOIN_ROOM',
+        roomCode,
+        name: '访客',
+        seatToken: guestToken,
+      });
+      const reJoinedTimer = guestRe.last('ROOM_JOINED')!.room.turnTimer;
+      expect(reJoinedTimer).not.toBeNull();
+      expect(reJoinedTimer!.remainingMs).toBe(9_000);
+      expect(reJoinedTimer!.seatIndex).toBe(0);
+
+      // 4. Advance remaining 9 seconds -> Seat 0 times out, server auto-acts and passes turn to Seat 1 with fresh 15s timer
+      vi.advanceTimersByTime(9_000);
+      const timeoutDelta = host.last('ACTION_APPLIED')!;
+      expect(timeoutDelta).toBeDefined();
+      expect(timeoutDelta.prevSeq).toBe(0);
+      expect(timeoutDelta.seq).toBe(1);
+      expect(timeoutDelta.timedOutPlayerId).toBe(seat0Id);
+      expect(timeoutDelta.t).toBe(15_000);
+
+      // 5. Seat 1 acts manually after 4s -> cancels Seat 1 timer cleanly & starts fresh 15s timer for Seat 0
+      vi.advanceTimersByTime(4_000);
+      const activeSeat1Conn = seat0Id === 'p1' ? guestRe.conn : seat1Client.conn;
+      const activeSeat1Rec = seat0Id === 'p1' ? guestRe : seat1Client;
+      manager.handleMessage(activeSeat1Conn, {
+        type: 'DISPATCH_ACTION',
+        action: { type: 'TAKE_TOKENS', tokens: { white: 1, blue: 1, green: 1 } },
+        expectedSeq: 1,
+      });
+      const ack = activeSeat1Rec.last('ACTION_ACK')!;
+      expect(ack.seq).toBe(2);
+      expect(ack.t).toBe(15_000);
+
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never times out when host disables thinking timer (turnTimeLimitSec: null)', () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new RoomManager({ aiDelayMs: 10 });
+      const host = createMockClient('u1');
+      const guest = createMockClient('u2');
+
+      manager.handleMessage(host.conn, {
+        type: 'CREATE_ROOM',
+        name: '房主',
+        turnTimeLimitSec: null,
+      });
+      const roomCode = host.last('ROOM_JOINED')!.room.roomCode;
+      expect(host.last('ROOM_JOINED')!.room.turnTimeLimitSec).toBeNull();
+      manager.handleMessage(guest.conn, {
+        type: 'JOIN_ROOM',
+        roomCode,
+        name: '访客',
+      });
+      manager.handleMessage(host.conn, { type: 'START_GAME' });
+
+      expect(host.last('GAME_STATE')!.turnTimer).toBeNull();
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      expect(host.last('ACTION_APPLIED')).toBeUndefined();
+
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

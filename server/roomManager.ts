@@ -12,12 +12,15 @@ import {
 } from '../src/game-core';
 import {
   ClientMessage,
+  DEFAULT_TURN_TIME_LIMIT_SEC,
   MAX_ROOM_PLAYERS,
   MIN_ROOM_PLAYERS,
   RoomSeat,
   RoomSnapshot,
   SeatVoiceState,
   ServerMessage,
+  TurnTimerSync,
+  clampTurnTimeLimitSec,
   normalizeRoomCode,
   sanitizePlayerName,
 } from '../src/transport/multiplayerProtocol';
@@ -48,9 +51,13 @@ interface RoomRecord {
   status: 'lobby' | 'playing';
   hostPlayerId: string;
   winningPoints: number;
+  turnTimeLimitSec: number | null;
   seats: InternalSeat[];
   game: GameState | null;
   aiTimer: ReturnType<typeof setTimeout> | null;
+  turnTimer: ReturnType<typeof setTimeout> | null;
+  turnDeadlineAt: number | null;
+  turnTimerLimitMs: number | null;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
   nextSeatUid: number;
 }
@@ -105,13 +112,21 @@ export class RoomManager {
         }
         return;
       case 'CREATE_ROOM':
-        this.handleCreateRoom(conn, msg.name, msg.winningPoints);
+        this.handleCreateRoom(
+          conn,
+          msg.name,
+          msg.winningPoints,
+          msg.turnTimeLimitSec,
+        );
         return;
       case 'JOIN_ROOM':
         this.handleJoinRoom(conn, msg.roomCode, msg.name, msg.seatToken);
         return;
       case 'UPDATE_ROOM_SETTINGS':
-        this.handleUpdateSettings(conn, msg.winningPoints);
+        this.handleUpdateSettings(conn, {
+          winningPoints: msg.winningPoints,
+          turnTimeLimitSec: msg.turnTimeLimitSec,
+        });
         return;
       case 'RENAME_SEAT':
         this.handleRenameSeat(conn, msg.name);
@@ -198,6 +213,7 @@ export class RoomManager {
     conn: ClientConnection,
     rawName: string,
     rawWinningPoints?: number,
+    rawTurnTimeLimitSec?: number | null,
   ): void {
     this.detachConnectionIfNeeded(conn, true);
 
@@ -215,14 +231,23 @@ export class RoomManager {
       voiceMuted: false,
     };
 
+    const turnTimeLimitSec =
+      rawTurnTimeLimitSec === undefined
+        ? DEFAULT_TURN_TIME_LIMIT_SEC
+        : clampTurnTimeLimitSec(rawTurnTimeLimitSec);
+
     const room: RoomRecord = {
       roomCode,
       status: 'lobby',
       hostPlayerId: playerId,
       winningPoints: clampWinningPoints(rawWinningPoints ?? WINNING_POINTS),
+      turnTimeLimitSec,
       seats: [hostSeat],
       game: null,
       aiTimer: null,
+      turnTimer: null,
+      turnDeadlineAt: null,
+      turnTimerLimitMs: null,
       cleanupTimer: null,
       nextSeatUid: 2,
     };
@@ -330,16 +355,35 @@ export class RoomManager {
 
   private handleUpdateSettings(
     conn: ClientConnection,
-    rawWinningPoints: number,
+    settings: {
+      winningPoints?: number;
+      turnTimeLimitSec?: number | null;
+    },
   ): void {
     const ctx = this.requireHostInLobby(conn);
     if (!ctx) return;
 
-    const nextWinningPoints = clampWinningPoints(rawWinningPoints);
-    if (ctx.room.winningPoints === nextWinningPoints) return;
+    let changed = false;
+    if (settings.winningPoints !== undefined) {
+      const nextWinningPoints = clampWinningPoints(settings.winningPoints);
+      if (ctx.room.winningPoints !== nextWinningPoints) {
+        ctx.room.winningPoints = nextWinningPoints;
+        changed = true;
+      }
+    }
+    if (settings.turnTimeLimitSec !== undefined) {
+      const nextTurnTimeLimitSec = clampTurnTimeLimitSec(
+        settings.turnTimeLimitSec,
+      );
+      if (ctx.room.turnTimeLimitSec !== nextTurnTimeLimitSec) {
+        ctx.room.turnTimeLimitSec = nextTurnTimeLimitSec;
+        changed = true;
+      }
+    }
 
-    ctx.room.winningPoints = nextWinningPoints;
-    this.broadcastRoomUpdate(ctx.room);
+    if (changed) {
+      this.broadcastRoomUpdate(ctx.room);
+    }
   }
 
   private handleRenameSeat(conn: ClientConnection, rawName: string): void {
@@ -476,24 +520,44 @@ export class RoomManager {
 
     // If caller acted on a stale sequence number, push authoritative resync immediately
     if (expectedSeq !== undefined && expectedSeq !== room.game.seq) {
-      conn.send({ type: 'GAME_STATE', game: room.game });
+      conn.send({
+        type: 'GAME_STATE',
+        game: room.game,
+        turnTimer: this.getTurnTimerSync(room),
+      });
       return;
     }
 
     try {
+      const prevPlayerIndex = room.game.currentPlayerIndex;
+      const prevRemainingMs =
+        room.turnDeadlineAt !== null
+          ? Math.max(0, room.turnDeadlineAt - Date.now())
+          : null;
       this.clearAiTimer(room);
+      this.clearTurnTimer(room);
       const prevSeq = room.game.seq;
       room.game = applyAction(room.game, action);
       const hash = computeGameStateHash(room.game);
 
-      // Fast ACK (~42B) back to the optimistically-predicted acting client
+      const samePlayerSubphase =
+        room.game.phase !== 'GAME_OVER' &&
+        room.game.currentPlayerIndex === prevPlayerIndex;
+      this.scheduleTurnDrivers(room, {
+        preserveGraceMs: samePlayerSubphase ? prevRemainingMs : null,
+      });
+      const turnTimer = this.getTurnTimerSync(room);
+      const timerRemField = turnTimer ? { t: turnTimer.remainingMs } : {};
+
+      // Fast ACK (~52B) back to the optimistically-predicted acting client
       conn.send({
         type: 'ACTION_ACK',
         seq: room.game.seq,
         hash,
+        ...timerRemField,
       });
 
-      // Ultra-compact (~95B) deterministic delta broadcast to all other players (220x smaller than full GameState)
+      // Ultra-compact (~115B) deterministic delta broadcast to all other players (>95x smaller than full GameState)
       this.broadcastMessage(
         room,
         {
@@ -502,11 +566,10 @@ export class RoomManager {
           seq: room.game.seq,
           action,
           hash,
+          ...timerRemField,
         },
         conn.id,
       );
-
-      this.scheduleAiIfNeeded(room);
     } catch (err) {
       const message = err instanceof Error ? err.message : '非法操作';
       conn.send({ type: 'ERROR', message });
@@ -516,7 +579,11 @@ export class RoomManager {
   private handleRequestSync(conn: ClientConnection): void {
     const ctx = this.getConnContext(conn);
     if (!ctx || !ctx.room.game) return;
-    conn.send({ type: 'GAME_STATE', game: ctx.room.game });
+    conn.send({
+      type: 'GAME_STATE',
+      game: ctx.room.game,
+      turnTimer: this.getTurnTimerSync(ctx.room),
+    });
   }
 
   private handleVoiceState(
@@ -621,6 +688,7 @@ export class RoomManager {
 
   private launchRoomMatch(room: RoomRecord): void {
     this.clearAiTimer(room);
+    this.clearTurnTimer(room);
     // Randomize every player's seat & turn order fairly on every match start and rematch
     this.shuffleSeats(room.seats);
     const players: PlayerConfig[] = room.seats.map((s) => ({
@@ -634,9 +702,121 @@ export class RoomManager {
       winningPoints: room.winningPoints,
     });
 
+    this.scheduleTurnDrivers(room);
     this.broadcastRoomUpdate(room);
     this.broadcastGameState(room);
-    this.scheduleAiIfNeeded(room);
+  }
+
+  /**
+   * Coordinates both server-side AI turns and human per-turn thinking countdowns.
+   * Always invoked BEFORE broadcasting state/delta so every client receives exact `turnTimer`.
+   */
+  private scheduleTurnDrivers(
+    room: RoomRecord,
+    options?: { preserveGraceMs?: number | null },
+  ): void {
+    this.clearAiTimer(room);
+    this.clearTurnTimer(room);
+    if (room.status !== 'playing' || !room.game || room.game.phase === 'GAME_OVER') {
+      return;
+    }
+    const current = room.game.players[room.game.currentPlayerIndex];
+    if (!current) return;
+
+    if (current.type === 'ai') {
+      this.scheduleAiIfNeeded(room);
+      return;
+    }
+
+    if (room.turnTimeLimitSec === null) return;
+
+    const fullLimitMs = room.turnTimeLimitSec * 1000;
+    const graceMs = options?.preserveGraceMs;
+    const durationMs =
+      graceMs !== undefined && graceMs !== null
+        ? Math.min(fullLimitMs, Math.max(graceMs, Math.min(fullLimitMs, 15_000)))
+        : fullLimitMs;
+
+    room.turnTimerLimitMs = durationMs > fullLimitMs ? durationMs : fullLimitMs;
+    room.turnDeadlineAt = Date.now() + durationMs;
+    room.turnTimer = setTimeout(() => {
+      this.handleTurnTimeout(room, false);
+    }, durationMs);
+  }
+
+  /**
+   * Authoritatively resolves a timed-out human turn using a valid AI-chosen action so
+   * an AFK/disconnected player can never stall the room. If that auto-action triggers an
+   * immediate subphase (`DISCARD_TOKENS` / `CHOOSE_NOBLE`) for the same timed-out player,
+   * chains a fast 450ms follow-up resolution automatically.
+   */
+  private handleTurnTimeout(room: RoomRecord, isSubphaseFollowUp: boolean): void {
+    room.turnTimer = null;
+    room.turnDeadlineAt = null;
+    room.turnTimerLimitMs = null;
+
+    if (room.status !== 'playing' || !room.game || room.game.phase === 'GAME_OVER') {
+      return;
+    }
+
+    const timedOutSeatIndex = room.game.currentPlayerIndex;
+    const timedOutPlayer = room.game.players[timedOutSeatIndex];
+    if (!timedOutPlayer || timedOutPlayer.type !== 'human') {
+      this.scheduleTurnDrivers(room);
+      return;
+    }
+
+    const prevSeq = room.game.seq;
+    const autoAction = chooseAiAction(room.game);
+    room.game = applyAction(room.game, autoAction);
+    const hash = computeGameStateHash(room.game);
+
+    const sameTimedOutStillActive =
+      room.game.phase !== 'GAME_OVER' &&
+      room.game.currentPlayerIndex === timedOutSeatIndex;
+
+    if (sameTimedOutStillActive) {
+      // Finish follow-up DISCARD_TOKENS / CHOOSE_NOBLE for this timed-out player cleanly
+      room.turnTimer = setTimeout(() => {
+        this.handleTurnTimeout(room, true);
+      }, 450);
+    } else {
+      this.scheduleTurnDrivers(room);
+    }
+
+    const turnTimer = this.getTurnTimerSync(room);
+    this.broadcastMessage(room, {
+      type: 'ACTION_APPLIED',
+      prevSeq,
+      seq: room.game.seq,
+      action: autoAction,
+      hash,
+      ...(turnTimer ? { t: turnTimer.remainingMs } : {}),
+      ...(isSubphaseFollowUp ? {} : { timedOutPlayerId: timedOutPlayer.id }),
+    });
+  }
+
+  private getTurnTimerSync(room: RoomRecord): TurnTimerSync | null {
+    if (
+      room.status !== 'playing' ||
+      !room.game ||
+      room.game.phase === 'GAME_OVER' ||
+      room.turnTimeLimitSec === null ||
+      room.turnDeadlineAt === null
+    ) {
+      return null;
+    }
+    const active = room.game.players[room.game.currentPlayerIndex];
+    if (!active || active.type !== 'human') return null;
+
+    const limitMs = room.turnTimerLimitMs ?? room.turnTimeLimitSec * 1000;
+    const remainingMs = Math.max(0, room.turnDeadlineAt - Date.now());
+    return {
+      limitMs,
+      remainingMs,
+      seatIndex: room.game.currentPlayerIndex,
+      seq: room.game.seq,
+    };
   }
 
   /** Unbiased Fisher-Yates shuffle backed by hardware CSPRNG (`crypto.randomInt`) */
@@ -673,15 +853,16 @@ export class RoomManager {
       room.game = applyAction(room.game, aiAction);
       const hash = computeGameStateHash(room.game);
 
+      this.scheduleTurnDrivers(room);
+      const turnTimer = this.getTurnTimerSync(room);
       this.broadcastMessage(room, {
         type: 'ACTION_APPLIED',
         prevSeq,
         seq: room.game.seq,
         action: aiAction,
         hash,
+        ...(turnTimer ? { t: turnTimer.remainingMs } : {}),
       });
-
-      this.scheduleAiIfNeeded(room);
     }, this.aiDelayMs);
   }
 
@@ -752,7 +933,11 @@ export class RoomManager {
 
   private broadcastGameState(room: RoomRecord): void {
     if (!room.game) return;
-    this.broadcastMessage(room, { type: 'GAME_STATE', game: room.game });
+    this.broadcastMessage(room, {
+      type: 'GAME_STATE',
+      game: room.game,
+      turnTimer: this.getTurnTimerSync(room),
+    });
   }
 
   private requireHostInLobby(
@@ -809,6 +994,8 @@ export class RoomManager {
       status: room.status,
       hostSeatIndex,
       winningPoints: room.winningPoints,
+      turnTimeLimitSec: room.turnTimeLimitSec,
+      turnTimer: this.getTurnTimerSync(room),
       seats,
       maxPlayers: MAX_ROOM_PLAYERS,
     };
@@ -858,8 +1045,18 @@ export class RoomManager {
     }
   }
 
+  private clearTurnTimer(room: RoomRecord): void {
+    if (room.turnTimer !== null) {
+      clearTimeout(room.turnTimer);
+      room.turnTimer = null;
+    }
+    room.turnDeadlineAt = null;
+    room.turnTimerLimitMs = null;
+  }
+
   private clearRoomTimers(room: RoomRecord): void {
     this.clearAiTimer(room);
+    this.clearTurnTimer(room);
     this.clearCleanupTimer(room);
   }
 

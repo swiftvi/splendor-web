@@ -14,6 +14,7 @@ import {
   TokenColor,
   TokenCounts,
   WINNING_POINTS,
+  chooseAiAction,
   clampWinningPoints,
   getTotalTokens,
   validateTakeTokens,
@@ -34,6 +35,8 @@ import {
 import {
   RoomSnapshot,
   SeatVoiceState,
+  TurnTimerSync,
+  clampTurnTimeLimitSec,
   normalizeRoomCode,
 } from '../transport/multiplayerProtocol';
 
@@ -561,6 +564,27 @@ export type OnlineStatus = 'idle' | 'connecting' | 'lobby' | 'playing' | 'error'
 export interface StartLocalGameOptions {
   winningPoints?: number;
   passHandoff?: boolean;
+  turnTimeLimitSec?: number | null;
+}
+
+export interface ActiveTurnTimer {
+  limitMs: number;
+  /** Local monotonic `performance.now()` deadline (immune to client/server wall-clock skew) */
+  deadlinePerfMs: number;
+  seatIndex: number;
+  seq: number;
+}
+
+function toActiveTurnTimer(
+  sync: TurnTimerSync | null | undefined,
+): ActiveTurnTimer | null {
+  if (!sync) return null;
+  return {
+    limitMs: sync.limitMs,
+    deadlinePerfMs: performance.now() + Math.max(0, sync.remainingMs),
+    seatIndex: sync.seatIndex,
+    seq: sync.seq,
+  };
 }
 
 export interface GameStoreState {
@@ -587,6 +611,8 @@ export interface GameStoreState {
   pendingInviteCode: string | null;
   /** Local pass-and-play (same-device multi-human) handoff settings & active curtain */
   localPassHandoffEnabled: boolean;
+  localTurnTimeLimitSec: number | null;
+  turnTimer: ActiveTurnTimer | null;
   pendingHandoffPlayerIndex: number | null;
   lastConfirmedHumanIndex: number | null;
   game: GameState;
@@ -620,9 +646,16 @@ export interface GameStoreState {
   startNewGame: (players: PlayerConfig[], options?: StartLocalGameOptions) => void;
   setLocalPassHandoffEnabled: (enabled: boolean) => void;
   confirmLocalHandoff: () => void;
-  createOnlineRoom: (name: string, winningPoints?: number) => void;
+  createOnlineRoom: (
+    name: string,
+    winningPoints?: number,
+    turnTimeLimitSec?: number | null,
+  ) => void;
   joinOnlineRoom: (roomCode: string, name: string, seatToken?: string) => void;
-  updateOnlineRoomSettings: (winningPoints: number) => void;
+  updateOnlineRoomSettings: (settings: {
+    winningPoints?: number;
+    turnTimeLimitSec?: number | null;
+  }) => void;
   renameOnlineSeat: (name: string) => void;
   addOnlineAiSeat: () => void;
   removeOnlineSeat: (seatIndex: number) => void;
@@ -816,6 +849,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
   let silentReconnectInFlight = false;
   let handoffTimer: ReturnType<typeof setTimeout> | null = null;
   let turnCueSoundTimer: ReturnType<typeof setTimeout> | null = null;
+  let localTurnTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
   const clearHandoffTimer = () => {
     if (handoffTimer !== null) {
@@ -829,6 +863,92 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       clearTimeout(turnCueSoundTimer);
       turnCueSoundTimer = null;
     }
+  };
+
+  const clearLocalTurnTimer = () => {
+    if (localTurnTimeoutHandle !== null) {
+      clearTimeout(localTurnTimeoutHandle);
+      localTurnTimeoutHandle = null;
+    }
+  };
+
+  /** Runs local-mode thinking countdown (for solo or local pass-and-play when enabled) */
+  const scheduleLocalTurnTimer = (
+    nextState: GameState,
+    limitSec: number | null,
+    options?: {
+      pausedForHandoff?: boolean;
+      preserveGraceMs?: number | null;
+      fastAutoFollowUp?: boolean;
+    },
+  ): ActiveTurnTimer | null => {
+    clearLocalTurnTimer();
+    if (
+      limitSec === null ||
+      options?.pausedForHandoff ||
+      nextState.phase === 'GAME_OVER'
+    ) {
+      return null;
+    }
+    const active = nextState.players[nextState.currentPlayerIndex];
+    if (!active || active.type !== 'human') return null;
+
+    const fullLimitMs = limitSec * 1000;
+    const graceMs = options?.preserveGraceMs;
+    const durationMs = options?.fastAutoFollowUp
+      ? 450
+      : graceMs !== undefined && graceMs !== null
+        ? Math.min(fullLimitMs, Math.max(graceMs, Math.min(fullLimitMs, 15_000)))
+        : fullLimitMs;
+
+    const expectedSeq = nextState.seq;
+    const timedOutSeat = nextState.currentPlayerIndex;
+    const timedOutName = active.name;
+    localTurnTimeoutHandle = setTimeout(() => {
+      localTurnTimeoutHandle = null;
+      const latest = get();
+      if (
+        latest.connectionMode !== 'local' ||
+        latest.pendingHandoffPlayerIndex !== null ||
+        latest.game.seq !== expectedSeq ||
+        latest.game.phase === 'GAME_OVER'
+      ) {
+        return;
+      }
+      const curPlayer = latest.game.players[latest.game.currentPlayerIndex];
+      if (!curPlayer || curPlayer.type !== 'human') return;
+
+      if (!options?.fastAutoFollowUp) {
+        soundEngine.playTurnTimeout();
+        latest.showToast(`${timedOutName} 思考超时，系统已自动代为行动`, 'error');
+      }
+      const autoAction = chooseAiAction(latest.game);
+      try {
+        latest.transport.dispatch(autoAction);
+        const after = get();
+        if (
+          after.connectionMode === 'local' &&
+          after.game.phase !== 'GAME_OVER' &&
+          after.game.currentPlayerIndex === timedOutSeat
+        ) {
+          scheduleLocalTurnTimer(after.game, after.localTurnTimeLimitSec, {
+            fastAutoFollowUp: true,
+          });
+        }
+      } catch {
+        // Ignore if state changed concurrently
+      }
+    }, durationMs);
+
+    if (options?.fastAutoFollowUp) {
+      return null;
+    }
+    return {
+      limitMs: fullLimitMs,
+      deadlinePerfMs: performance.now() + durationMs,
+      seatIndex: nextState.currentPlayerIndex,
+      seq: nextState.seq,
+    };
   };
 
   const scheduleYourTurnSound = (delayMs: number, expectedSeq: number) => {
@@ -854,6 +974,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     if (cur.connectionMode === 'remote' && nextState.seq === 0) {
       clearHandoffTimer();
       clearTurnCueSoundTimer();
+      clearLocalTurnTimer();
       soundEngine.playCardTap();
       const myPlayerId =
         cur.localPlayerId ??
@@ -872,9 +993,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         nextState.players[resolvedSeatIndex]?.type === 'human';
       const hiddenNow = isDocumentHidden();
       const now = performance.now();
+      const syncedTimer =
+        cur.turnTimer && cur.turnTimer.seq === nextState.seq
+          ? cur.turnTimer
+          : toActiveTurnTimer(cur.room?.turnTimer);
       set({
         game: nextState,
         localSeatIndex: resolvedSeatIndex,
+        turnTimer: syncedTimer,
         onlineStatus: 'playing',
         onlineError: null,
         pendingHandoffPlayerIndex: null,
@@ -987,6 +1113,25 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       isLocalMultiHuman && nextPlayer ? `轮到 ${nextPlayer.name}` : '轮到你了';
     const hasOpponentNobleNow = nobleEffects.some((n) => !n.isLocalSelf);
 
+    let nextLocalTurnTimer: ActiveTurnTimer | null | undefined = undefined;
+    if (cur.connectionMode === 'local') {
+      const samePlayerSubphase =
+        nextState.phase !== 'GAME_OVER' &&
+        prevState.currentPlayerIndex === nextState.currentPlayerIndex;
+      const prevRem =
+        samePlayerSubphase && cur.turnTimer
+          ? Math.max(0, cur.turnTimer.deadlinePerfMs - performance.now())
+          : null;
+      nextLocalTurnTimer = scheduleLocalTurnTimer(
+        nextState,
+        cur.localTurnTimeLimitSec,
+        {
+          pausedForHandoff: shouldTriggerHandoff,
+          preserveGraceMs: prevRem,
+        },
+      );
+    }
+
     set((prev) => {
       let nextInspected: InspectedTarget | null = null;
       if (
@@ -1063,6 +1208,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
 
       return {
         game: nextState,
+        turnTimer:
+          prev.connectionMode === 'local'
+            ? (nextLocalTurnTimer ?? null)
+            : nextState.phase === 'GAME_OVER'
+              ? null
+              : prev.turnTimer && prev.turnTimer.seq === nextState.seq
+                ? prev.turnTimer
+                : null,
         onlineStatus:
           prev.connectionMode === 'remote' ? 'playing' : prev.onlineStatus,
         lastConfirmedHumanIndex: nextConfirmedHuman,
@@ -1185,6 +1338,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
   ) => {
     clearHandoffTimer();
     clearTurnCueSoundTimer();
+    clearLocalTurnTimer();
     resetVoiceSession();
     const cur = get();
     if (cur.transport instanceof RemoteTransport) {
@@ -1205,6 +1359,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     }
     clearHandoffTimer();
     clearTurnCueSoundTimer();
+    clearLocalTurnTimer();
     cur.transport.dispose();
     const remote = new RemoteTransport(cur.game, {
       onRoomJoined: ({ room, seatIndex, game }) => {
@@ -1231,6 +1386,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           room,
           localPlayerId: mySeat?.playerId ?? prev.localPlayerId,
           localSeatIndex: seatIndex,
+          turnTimer: isPlaying ? toActiveTurnTimer(room.turnTimer) : null,
           roomLatencies: { ...prev.roomLatencies, ...seatLatencies },
           voicePeerStates: voiceStates,
           pendingInviteCode: null,
@@ -1264,6 +1420,12 @@ export const useGameStore = create<GameStoreState>((set, get) => {
             localPlayerId: myPlayerId,
             localSeatIndex:
               matchedSeatIndex >= 0 ? matchedSeatIndex : prev.localSeatIndex,
+            turnTimer:
+              room.status === 'playing'
+                ? room.turnTimer !== null
+                  ? toActiveTurnTimer(room.turnTimer)
+                  : prev.turnTimer
+                : null,
             roomLatencies: { ...prev.roomLatencies, ...seatLatencies },
             voicePeerStates: voiceStates,
             onlineStatus: room.status === 'playing' ? 'playing' : 'lobby',
@@ -1271,6 +1433,27 @@ export const useGameStore = create<GameStoreState>((set, get) => {
               room.status === 'playing' ? false : prev.showSetupModal,
           };
         });
+      },
+      onTurnTimerSync: (sync, timedOutPlayerId) => {
+        const curState = get();
+        if (timedOutPlayerId) {
+          soundEngine.playTurnTimeout();
+          const timedOutPlayer = curState.game.players.find(
+            (p) => p.id === timedOutPlayerId,
+          );
+          if (timedOutPlayerId === curState.localPlayerId) {
+            curState.showToast(
+              '思考时间已到，系统已自动为你执行本回合操作',
+              'error',
+            );
+          } else if (timedOutPlayer) {
+            curState.showToast(
+              `${timedOutPlayer.name} 思考超时，系统已自动代为行动`,
+              'info',
+            );
+          }
+        }
+        set({ turnTimer: toActiveTurnTimer(sync) });
       },
       onVoiceRoster: (states) => {
         voiceEngine.syncPeersWithRoster(states);
@@ -1328,6 +1511,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         // Handled through transport.subscribe(handleStateUpdate)
       },
       onRoomLeft: () => {
+        clearLocalTurnTimer();
         resetVoiceSession();
         const local = new LocalTransport({ players: DEFAULT_PLAYERS });
         local.subscribe(handleStateUpdate);
@@ -1339,6 +1523,8 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           room: null,
           localPlayerId: null,
           localSeatIndex: null,
+          localTurnTimeLimitSec: null,
+          turnTimer: null,
           localRttMs: null,
           roomLatencies: {},
           voicePeerStates: {},
@@ -1366,6 +1552,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
             room: null,
             localPlayerId: null,
             localSeatIndex: null,
+            turnTimer: null,
             localRttMs: null,
             roomLatencies: {},
             pendingHandoffPlayerIndex: null,
@@ -1451,6 +1638,8 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     voiceAutoMutedIds: {},
     pendingInviteCode: shouldOpenInviteModalOnBoot ? initialInviteCode : null,
     localPassHandoffEnabled: true,
+    localTurnTimeLimitSec: null,
+    turnTimer: null,
     pendingHandoffPlayerIndex: null,
     lastConfirmedHumanIndex: 0,
     game: initialTransport.getState(),
@@ -1482,9 +1671,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
     startNewGame: (players, options) => {
       clearHandoffTimer();
       clearTurnCueSoundTimer();
+      clearLocalTurnTimer();
       soundEngine.playCardTap();
       const winningPoints = clampWinningPoints(options?.winningPoints);
       const passHandoff = options?.passHandoff ?? get().localPassHandoffEnabled;
+      const nextTurnLimitSec =
+        options?.turnTimeLimitSec === undefined
+          ? get().localTurnTimeLimitSec
+          : clampTurnTimeLimitSec(options.turnTimeLimitSec);
       const cur = get();
       let activeTransport: GameTransport = cur.transport;
       if (cur.connectionMode === 'remote' || cur.transport instanceof RemoteTransport) {
@@ -1498,6 +1692,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const isMultiHuman =
         nextGame.players.filter((p) => p.type === 'human').length >= 2;
       const now = performance.now();
+      const initialLocalTimer = scheduleLocalTurnTimer(nextGame, nextTurnLimitSec);
       set({
         transport: activeTransport,
         connectionMode: 'local',
@@ -1513,6 +1708,8 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         voiceAutoMutedIds: {},
         pendingInviteCode: null,
         localPassHandoffEnabled: passHandoff,
+        localTurnTimeLimitSec: nextTurnLimitSec,
+        turnTimer: initialLocalTimer,
         pendingHandoffPlayerIndex: null,
         lastConfirmedHumanIndex: firstHumanIdx >= 0 ? firstHumanIdx : null,
         game: nextGame,
@@ -1544,12 +1741,17 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const cur = get();
       const activeIdx = cur.game.currentPlayerIndex;
       const activeIsHuman = cur.game.players[activeIdx]?.type === 'human';
+      const resumedTimer =
+        !enabled && cur.pendingHandoffPlayerIndex !== null
+          ? scheduleLocalTurnTimer(cur.game, cur.localTurnTimeLimitSec)
+          : cur.turnTimer;
       set({
         localPassHandoffEnabled: enabled,
         pendingHandoffPlayerIndex: enabled ? cur.pendingHandoffPlayerIndex : null,
         lastConfirmedHumanIndex: !enabled && activeIsHuman
           ? activeIdx
           : cur.lastConfirmedHumanIndex,
+        turnTimer: resumedTimer,
       });
       get().showToast(
         enabled ? '已开启同机轮换交接确认' : '已关闭同机轮换交接确认（即时切换）',
@@ -1565,9 +1767,14 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const incoming = cur.game.players[targetIdx];
       const now = performance.now();
       soundEngine.playCardTap();
+      const resumedTimer = scheduleLocalTurnTimer(
+        cur.game,
+        cur.localTurnTimeLimitSec,
+      );
       set({
         pendingHandoffPlayerIndex: null,
         lastConfirmedHumanIndex: targetIdx,
+        turnTimer: resumedTimer,
         stagedTokens: {},
         inspected: null,
         turnCueSeq: cur.turnCueSeq + 1,
@@ -1578,11 +1785,11 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       scheduleYourTurnSound(85, cur.game.seq);
     },
 
-    createOnlineRoom: (name, winningPoints) => {
+    createOnlineRoom: (name, winningPoints, turnTimeLimitSec) => {
       silentReconnectInFlight = false;
       set({ onlineStatus: 'connecting', onlineError: null });
       const remote = ensureRemoteTransport();
-      remote.createRoom(name, winningPoints);
+      remote.createRoom(name, winningPoints, turnTimeLimitSec);
     },
 
     joinOnlineRoom: (roomCode, name, seatToken) => {
@@ -1597,10 +1804,21 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       remote.joinRoom(normalized, name, seatToken);
     },
 
-    updateOnlineRoomSettings: (winningPoints) => {
+    updateOnlineRoomSettings: (settings) => {
       const t = get().transport;
       if (t instanceof RemoteTransport) {
-        t.updateRoomSettings(clampWinningPoints(winningPoints));
+        t.updateRoomSettings({
+          ...(settings.winningPoints !== undefined
+            ? { winningPoints: clampWinningPoints(settings.winningPoints) }
+            : {}),
+          ...(settings.turnTimeLimitSec !== undefined
+            ? {
+                turnTimeLimitSec: clampTurnTimeLimitSec(
+                  settings.turnTimeLimitSec,
+                ),
+              }
+            : {}),
+        });
       }
     },
 
@@ -1652,6 +1870,8 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         room: null,
         localPlayerId: null,
         localSeatIndex: null,
+        localTurnTimeLimitSec: null,
+        turnTimer: null,
         localRttMs: null,
         roomLatencies: {},
         voicePeerStates: {},

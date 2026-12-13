@@ -27,6 +27,7 @@ import {
 import { GemCutIcon } from './GemBadge';
 import { formatLatencyMs, getLatencyToneClass } from './latencyFormat';
 import { PlayerAvatar } from './PlayerAvatar';
+import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 
 interface GemPiecePalette {
   cardBg: string;
@@ -1121,10 +1122,16 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
       <div
         data-player-seat={player.id}
         data-seat-edge="bottom"
-        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[1000px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
+        className="pointer-events-auto relative shrink-0 h-[84px] pt-[5px] pb-[3px] w-auto max-w-[1040px] px-4 sm:px-5 lg:px-6 flex items-center gap-3 sm:gap-4 lg:gap-5 max-[940px]:scale-[0.9] max-[820px]:scale-[0.8] max-[700px]:scale-[0.72] origin-bottom"
       >
         {/* Sculpted chamfered dark-ebony & hammered-brass architectural stage */}
         <StageArchitecturalFrame active={isMyTurn} turnCueSeq={turnCueSeq} />
+
+        {/* Live per-turn thinking countdown ribbon kissing the top brass molding */}
+        <TurnTimerProgressBar
+          seatIndex={primaryPlayerIndex}
+          className="top-0 left-[18px] right-[18px] h-[2.5px] z-[16]"
+        />
 
         {/* Expanding 24k coronation flash + floating arrival badge on bottom dock */}
         {latestNobleImpact && (
@@ -1163,8 +1170,8 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
             size={44}
           />
 
-          <div className="flex flex-col justify-center min-w-[74px] max-w-[172px]">
-            {/* Player serif identity + active antique-gold turn cartouche (or quiet dimmed active opponent name) */}
+          <div className="flex flex-col justify-center min-w-[74px] max-w-[228px]">
+            {/* Player serif identity + active antique-gold turn cartouche & live countdown */}
             <div className="flex items-center gap-1.5 leading-none">
               <span
                 className={`font-display text-[15px] font-bold tracking-wide truncate transition-[color] duration-150 ${
@@ -1175,16 +1182,19 @@ function DesktopPlayerDock({ primaryPlayerIndex }: { primaryPlayerIndex: number 
               </span>
 
               {turnBadge ? (
-                <span
-                  data-turn-badge="active"
-                  className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2.5px] rounded-[4px] border text-[10px] font-bold tracking-[0.06em] leading-none ${turnBadge.className}`}
-                >
+                <>
                   <span
-                    aria-hidden="true"
-                    className={`w-[4.5px] h-[4.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${turnBadge.dotClass}`}
-                  />
-                  {turnBadge.label}
-                </span>
+                    data-turn-badge="active"
+                    className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2.5px] rounded-[4px] border text-[10px] font-bold tracking-[0.06em] leading-none ${turnBadge.className}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-[4.5px] h-[4.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${turnBadge.dotClass}`}
+                    />
+                    {turnBadge.label}
+                  </span>
+                  <TurnTimerBadge seatIndex={primaryPlayerIndex} size="md" />
+                </>
               ) : !isMyTurn && game.phase !== 'GAME_OVER' && activePlayer.id !== player.id ? (
                 <span
                   title={activePlayer.name}

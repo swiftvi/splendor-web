@@ -1251,6 +1251,55 @@ class SoundEngine {
     this.playPluckedLuteNote(ctx, 493.88, now + 0.125, 0.62, 0.11);
   }
 
+  /**
+   * Subtle antique brass pocket-watch escapement tick for the final 5 seconds of your turn.
+   * Gently steps pitch upward as the final seconds count down without ever feeling shrill.
+   */
+  playTimerTick(secondsLeft: number): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const out = this.getOutputNode(ctx);
+
+    const urgency = Math.max(0, Math.min(4, 5 - secondsLeft));
+    const pitch = 1 + urgency * 0.045;
+    const peak = 0.085 + urgency * 0.016;
+
+    // 1. Crisp 18ms wood-brass escapement click
+    this.playWoodFormantImpulse(
+      ctx,
+      now,
+      [940 * pitch, 1780 * pitch],
+      peak * 1.15,
+      0.022,
+      [11.0, 14.0],
+    );
+
+    // 2. Tiny crystalline brass watch-spring glint
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1480 * pitch, now);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(peak * 0.65, now + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.055);
+    osc.connect(g);
+    g.connect(out);
+    osc.start(now);
+    osc.stop(now + 0.068);
+  }
+
+  /** Warm bronze double-tap signaling that a turn timer expired and auto-resolved */
+  playTurnTimeout(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    this.playWoodFormantImpulse(ctx, now, [220, 410], 0.16, 0.055, [8.5, 11.0]);
+    this.playPluckedLuteNote(ctx, 392.0, now + 0.005, 0.36, 0.115);
+    this.playPluckedLuteNote(ctx, 329.63, now + 0.12, 0.48, 0.125);
+  }
+
   /** Polite muffled hollow-oak double thud for blocked/invalid action */
   playError(): void {
     const ctx = this.ensureContext();

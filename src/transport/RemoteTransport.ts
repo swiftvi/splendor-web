@@ -12,6 +12,7 @@ import {
   RoomSnapshot,
   SeatVoiceState,
   ServerMessage,
+  TurnTimerSync,
   normalizeRoomCode,
 } from './multiplayerProtocol';
 
@@ -81,6 +82,10 @@ export interface RemoteTransportCallbacks {
   onLatencyUpdate: (latencies: Record<string, number | null>, localRttMs: number | null) => void;
   onVoiceRoster?: (states: Record<string, SeatVoiceState>) => void;
   onVoiceFrame?: (packet: Uint8Array) => void;
+  onTurnTimerSync?: (
+    timer: TurnTimerSync | null,
+    timedOutPlayerId?: string,
+  ) => void;
   onGameState: (game: GameState) => void;
   onRoomLeft: () => void;
   onError: (message: string) => void;
@@ -121,6 +126,7 @@ export class RemoteTransport implements GameTransport {
   private initialPingTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private activeSession: StoredOnlineSession | null = null;
+  private roomTurnTimeLimitMs: number | null = null;
   private smoothedRttMs: number | null = null;
   private hasReportedInitialRtt = false;
   private metrics: RemoteLatencyMetrics = {
@@ -188,10 +194,14 @@ export class RemoteTransport implements GameTransport {
     this.send({ type: 'REMATCH' });
   }
 
-  createRoom(name: string, winningPoints?: number): void {
+  createRoom(
+    name: string,
+    winningPoints?: number,
+    turnTimeLimitSec?: number | null,
+  ): void {
     this.explicitLeave = false;
     this.activeSession = null;
-    this.send({ type: 'CREATE_ROOM', name, winningPoints });
+    this.send({ type: 'CREATE_ROOM', name, winningPoints, turnTimeLimitSec });
   }
 
   joinRoom(roomCode: string, name: string, seatToken?: string): void {
@@ -204,8 +214,11 @@ export class RemoteTransport implements GameTransport {
     });
   }
 
-  updateRoomSettings(winningPoints: number): void {
-    this.send({ type: 'UPDATE_ROOM_SETTINGS', winningPoints });
+  updateRoomSettings(settings: {
+    winningPoints?: number;
+    turnTimeLimitSec?: number | null;
+  }): void {
+    this.send({ type: 'UPDATE_ROOM_SETTINGS', ...settings });
   }
 
   renameSeat(name: string): void {
@@ -454,6 +467,10 @@ export class RemoteTransport implements GameTransport {
         break;
       case 'ROOM_JOINED': {
         const mySeat = msg.room.seats[msg.seatIndex];
+        this.roomTurnTimeLimitMs =
+          msg.room.turnTimeLimitSec !== null
+            ? msg.room.turnTimeLimitSec * 1000
+            : null;
         this.activeSession = {
           roomCode: msg.room.roomCode,
           seatToken: msg.seatToken,
@@ -474,12 +491,19 @@ export class RemoteTransport implements GameTransport {
         break;
       }
       case 'ROOM_UPDATE':
+        this.roomTurnTimeLimitMs =
+          msg.room.turnTimeLimitSec !== null
+            ? msg.room.turnTimeLimitSec * 1000
+            : null;
         this.callbacks.onRoomUpdate(msg.room);
         break;
       case 'GAME_STATE':
         this.pendingOptimistic = null;
         this.state = msg.game;
         this.confirmedState = msg.game;
+        if (msg.turnTimer !== undefined) {
+          this.callbacks.onTurnTimerSync?.(msg.turnTimer);
+        }
         this.emitState(msg.game);
         break;
       case 'ACTION_ACK': {
@@ -490,6 +514,16 @@ export class RemoteTransport implements GameTransport {
             Math.round((performance.now() - pending.dispatchedAt) * 100) / 100;
           this.confirmedState = this.state;
           this.pendingOptimistic = null;
+          this.callbacks.onTurnTimerSync?.(
+            typeof msg.t === 'number'
+              ? {
+                  limitMs: Math.max(this.roomTurnTimeLimitMs ?? msg.t, msg.t),
+                  remainingMs: msg.t,
+                  seatIndex: this.confirmedState.currentPlayerIndex,
+                  seq: this.confirmedState.seq,
+                }
+              : null,
+          );
         } else {
           // Rare divergence fallback: request authoritative full snapshot
           this.pendingOptimistic = null;
@@ -515,6 +549,17 @@ export class RemoteTransport implements GameTransport {
           this.pendingOptimistic = null;
           this.confirmedState = applied;
           this.state = applied;
+          this.callbacks.onTurnTimerSync?.(
+            typeof msg.t === 'number'
+              ? {
+                  limitMs: Math.max(this.roomTurnTimeLimitMs ?? msg.t, msg.t),
+                  remainingMs: msg.t,
+                  seatIndex: applied.currentPlayerIndex,
+                  seq: applied.seq,
+                }
+              : null,
+            msg.timedOutPlayerId,
+          );
           this.emitState(applied);
         } catch {
           this.pendingOptimistic = null;

@@ -36,6 +36,7 @@ import {
 import { QualityControllerButton } from './QualityController';
 import { GemCutIcon, TABLETOP_CARD_ENAMEL, TabletopGemChip } from './GemBadge';
 import { PlayerAvatar } from './PlayerAvatar';
+import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 import { VoiceControllerButton } from './VoiceController';
 import {
   formatLatencyMs,
@@ -193,10 +194,17 @@ function MobileOpponentCard({
           active={isCurrent}
           size={22}
         />
+        <TurnTimerProgressBar
+          seatIndex={playerIndex}
+          className="bottom-0 left-3 right-3 h-[2px] rounded-full z-10"
+        />
         <div className="min-w-0 flex flex-col items-start leading-none">
-          <span className="text-[10.5px] font-semibold text-[#f2ead9] truncate max-w-[64px]">
-            {player.name}
-          </span>
+          <div className="flex items-center gap-1 min-w-0">
+            <span className="text-[10.5px] font-semibold text-[#f2ead9] truncate max-w-[60px]">
+              {player.name}
+            </span>
+            {isCurrent && <TurnTimerBadge seatIndex={playerIndex} size="xs" />}
+          </div>
           <div className="flex items-center gap-1 mt-[2px] tabular-nums">
             <span className="text-[9.5px] text-[#b8ae9b]">
               {totalTokens}/{MAX_TOKENS}
@@ -259,6 +267,10 @@ function MobileOpponentCard({
           positionClass="top-full mt-1.5 left-1/2 -translate-x-1/2"
         />
       )}
+      <TurnTimerProgressBar
+        seatIndex={playerIndex}
+        className="bottom-0 left-2 right-2 h-[2px] rounded-full z-10"
+      />
       {/* Top line: Avatar + Name + Prestige Score */}
       <div className="flex items-center gap-1.5 min-w-0 w-full">
         <PlayerAvatar
@@ -276,6 +288,7 @@ function MobileOpponentCard({
             >
               {player.name}
             </span>
+            {isCurrent && <TurnTimerBadge seatIndex={playerIndex} size="xs" />}
           </div>
           <div className="flex items-center gap-1.5 mt-[2px] text-[9.5px] text-[#a59b88] tabular-nums leading-none">
             <span>筹 {totalTokens}/{MAX_TOKENS}</span>
@@ -846,6 +859,10 @@ export function MobilePlayerDock({
               : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/28 shadow-[0_8px_24px_rgba(0,0,0,0.68)]'
           }`}
         >
+          <TurnTimerProgressBar
+            seatIndex={primaryPlayerIndex}
+            className="top-0 left-3 right-3 h-[2px] rounded-full z-20"
+          />
           {isMyTurn && (
             <span
               aria-hidden="true"
@@ -912,16 +929,19 @@ export function MobilePlayerDock({
                   {player.name}
                 </span>
                 {mobileTurnBadge && (
-                  <span
-                    data-turn-badge="active"
-                    className={`shrink-0 inline-flex items-center gap-0.5 px-1 py-[1.5px] rounded-[4px] border text-[9px] font-bold leading-none ${mobileTurnBadge.className}`}
-                  >
+                  <>
                     <span
-                      aria-hidden="true"
-                      className={`w-[3.5px] h-[3.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
-                    />
-                    {mobileTurnBadge.shortLabel}
-                  </span>
+                      data-turn-badge="active"
+                      className={`shrink-0 inline-flex items-center gap-0.5 px-1 py-[1.5px] rounded-[4px] border text-[9px] font-bold leading-none ${mobileTurnBadge.className}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`w-[3.5px] h-[3.5px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
+                      />
+                      {mobileTurnBadge.shortLabel}
+                    </span>
+                    <TurnTimerBadge seatIndex={primaryPlayerIndex} size="xs" />
+                  </>
                 )}
               </div>
               <span
@@ -1016,6 +1036,10 @@ export function MobilePlayerDock({
             : 'bg-gradient-to-b from-[#1e1813]/96 to-[#110e0b]/98 border-[#d6b873]/30 shadow-[0_10px_28px_rgba(0,0,0,0.72)]'
         }`}
       >
+        <TurnTimerProgressBar
+          seatIndex={primaryPlayerIndex}
+          className="top-0 left-3.5 right-3.5 h-[2.5px] rounded-full z-20"
+        />
         {isMyTurn && (
           <span
             aria-hidden="true"
@@ -1088,16 +1112,19 @@ export function MobilePlayerDock({
                   {player.name}
                 </span>
                 {mobileTurnBadge ? (
-                  <span
-                    data-turn-badge="active"
-                    className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[4px] border text-[9.5px] font-bold tracking-[0.04em] leading-none ${mobileTurnBadge.className}`}
-                  >
+                  <>
                     <span
-                      aria-hidden="true"
-                      className={`w-[4px] h-[4px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
-                    />
-                    {mobileTurnBadge.label}
-                  </span>
+                      data-turn-badge="active"
+                      className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[4px] border text-[9.5px] font-bold tracking-[0.04em] leading-none ${mobileTurnBadge.className}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`w-[4px] h-[4px] rotate-45 shrink-0 hud-turn-ambient-halo ${mobileTurnBadge.dotClass}`}
+                      />
+                      {mobileTurnBadge.label}
+                    </span>
+                    <TurnTimerBadge seatIndex={primaryPlayerIndex} size="xs" />
+                  </>
                 ) : !isMyTurn &&
                   game.phase !== 'GAME_OVER' &&
                   activePlayer.id !== player.id ? (

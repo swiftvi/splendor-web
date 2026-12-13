@@ -50,6 +50,7 @@ import {
   getLatencyToneClass,
 } from './latencyFormat';
 import { PlayerAvatar } from './PlayerAvatar';
+import { TurnTimerBadge, TurnTimerProgressBar } from './TurnTimer';
 import { VoiceControllerButton } from './VoiceController';
 
 const TOOLBAR_BUTTON_MOTION =
@@ -903,6 +904,11 @@ function OpponentTopPlaque({
         compact ? 'gap-1.5 px-2 py-1' : 'gap-2 px-2.5 py-1'
       } ${isCurrent ? 'hud-glass-active' : 'hud-glass'}`}
     >
+      {/* Live opponent thinking countdown bar along bottom hairline */}
+      <TurnTimerProgressBar
+        seatIndex={playerIndex}
+        className="bottom-0 left-2.5 right-2.5 h-[2px] rounded-full z-10"
+      />
       {/* Expanding 24k coronation halo when a noble lands on this top seat */}
       {latestNobleImpact && (
         <span
@@ -986,6 +992,7 @@ function OpponentTopPlaque({
             >
               {player.name}
             </span>
+            {isCurrent && <TurnTimerBadge seatIndex={playerIndex} size="xs" />}
             <OpponentVoiceBadge meta={onlineState} />
           </div>
 
@@ -1306,6 +1313,12 @@ function OpponentSideConsole({
       {/* Chamfered ebony-velvet & hammered antique-brass architectural console frame */}
       <SideStageArchitecturalFrame side={side} active={isCurrent} />
 
+      {/* Live opponent thinking countdown bar along top brass rail */}
+      <TurnTimerProgressBar
+        seatIndex={playerIndex}
+        className="top-0 left-4 right-4 h-[2.5px] rounded-full z-20"
+      />
+
       {/* Expanding 24k coronation halo + royal arrival pill when a noble lands on this side seat */}
       {latestNobleImpact && (
         <span
@@ -1359,6 +1372,7 @@ function OpponentSideConsole({
               >
                 {player.name}
               </span>
+              {isCurrent && <TurnTimerBadge seatIndex={playerIndex} size="sm" />}
               <OpponentVoiceBadge meta={onlineState} />
             </div>
 

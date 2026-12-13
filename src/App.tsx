@@ -6,6 +6,7 @@ import { selectPrimaryPlayerIndex, useGameStore } from './store/useGameStore';
 import { ActionDock } from './ui/ActionDock';
 import { CelebrationOverlay } from './ui/CelebrationOverlay';
 import { YourTurnCueOverlay } from './ui/TurnCueOverlay';
+import { TurnTimerSoundDriver } from './ui/TurnTimer';
 import {
   LocalHandoffModal,
   PortraitOrientationHint,
@@ -33,6 +34,7 @@ export function App() {
       <TopBar primaryPlayerIndex={primaryPlayerIndex} />
       <CelebrationOverlay />
       <YourTurnCueOverlay />
+      <TurnTimerSoundDriver />
       <ToastBanner />
       <ActionDock />
       <PlayerDock primaryPlayerIndex={primaryPlayerIndex} />

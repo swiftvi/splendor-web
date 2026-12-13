@@ -2,6 +2,7 @@ import { ReactNode, useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
+  Clock,
   Copy,
   Crown,
   Dices,
@@ -35,8 +36,13 @@ import {
 import { DEFAULT_PLAYERS, useGameStore } from '../store/useGameStore';
 import { useDeviceLayout } from '../utils/device';
 import {
+  DEFAULT_TURN_TIME_LIMIT_SEC,
   MAX_ROOM_PLAYERS,
+  MAX_TURN_TIME_LIMIT_SEC,
   MIN_ROOM_PLAYERS,
+  MIN_TURN_TIME_LIMIT_SEC,
+  TURN_TIME_PRESETS,
+  clampTurnTimeLimitSec,
   normalizeRoomCode,
 } from '../transport/multiplayerProtocol';
 import {
@@ -257,6 +263,150 @@ function WinningPointsSelector({
   );
 }
 
+function TurnTimeSelector({
+  value,
+  onChange,
+  disabled = false,
+  label = '思考时间',
+  hint,
+}: {
+  value: number | null;
+  onChange?: (next: number | null) => void;
+  disabled?: boolean;
+  label?: string;
+  hint?: string;
+}) {
+  const [rememberedSec, setRememberedSec] = useState<number>(
+    value ?? DEFAULT_TURN_TIME_LIMIT_SEC,
+  );
+
+  useEffect(() => {
+    if (value !== null) {
+      setRememberedSec(value);
+    }
+  }, [value]);
+
+  const enabled = value !== null;
+  const activeSec = value ?? rememberedSec;
+
+  const toggleEnabled = () => {
+    if (disabled || !onChange) return;
+    onChange(enabled ? null : rememberedSec);
+  };
+
+  const step = (delta: number) => {
+    if (disabled || !onChange || !enabled) return;
+    onChange(clampTurnTimeLimitSec(activeSec + delta));
+  };
+
+  return (
+    <div className="py-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Clock
+            size={13}
+            strokeWidth={1.8}
+            absoluteStrokeWidth
+            className={enabled ? 'text-[#e2c57a] shrink-0' : 'text-[#8d8372] shrink-0'}
+          />
+          <span className="text-[12px] text-[#bdb29c]">{label}</span>
+          {hint && (
+            <span className="text-[10.5px] text-[#8d8372]">{hint}</span>
+          )}
+        </div>
+
+        {disabled || !onChange ? (
+          <span
+            className={`px-2.5 py-1 rounded-[8px] border font-display text-[12px] font-bold tabular-nums ${
+              enabled
+                ? 'bg-[#e2c57a]/14 border-[#d6b873]/38 text-[#f2db99]'
+                : 'bg-white/[0.04] border-[#e6d5b2]/[0.14] text-[#a99e8a]'
+            }`}
+          >
+            {enabled ? `${activeSec} 秒 / 回合` : '不限时'}
+          </span>
+        ) : (
+          <button
+            type="button"
+            role="switch"
+            aria-label={`开关${label}`}
+            aria-checked={enabled}
+            onClick={toggleEnabled}
+            className="inline-flex items-center gap-2 cursor-pointer group"
+          >
+            <span
+              className={`text-[11.5px] font-semibold tabular-nums transition-colors ${
+                enabled ? 'text-[#f2db99]' : 'text-[#8d8372] group-hover:text-[#cfc5b2]'
+              }`}
+            >
+              {enabled ? `每回合 ${activeSec} 秒` : '不限时'}
+            </span>
+            <span
+              className={`relative w-9 h-5 rounded-full shrink-0 transition-colors ${
+                enabled ? 'bg-[#e2c57a]' : 'bg-white/[0.14]'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-4 h-4 rounded-full bg-[#171209] shadow transition-transform ${
+                  enabled ? 'translate-x-[18px]' : 'translate-x-0.5'
+                }`}
+              />
+            </span>
+          </button>
+        )}
+      </div>
+
+      {!disabled && onChange && enabled && (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+          <div className="flex p-[2.5px] gap-0.5 bg-black/30 border border-[#e6d5b2]/[0.14] rounded-[9px]">
+            {TURN_TIME_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => onChange(preset)}
+                className={`px-2 py-0.5 rounded-[6.5px] text-[11.5px] font-semibold tabular-nums cursor-pointer ${MODAL_BUTTON_MOTION} ${
+                  activeSec === preset
+                    ? 'bg-[#e2c57a] text-[#171209] shadow-[inset_0_1px_0_rgba(255,250,235,0.45)]'
+                    : 'bg-transparent text-[#bdb29c] hover:text-[#f2ead9] hover:bg-white/[0.06]'
+                }`}
+              >
+                {preset}s
+              </button>
+            ))}
+          </div>
+
+          <div className="inline-flex items-center rounded-[9px] bg-black/30 border border-[#e6d5b2]/[0.14] p-[2.5px]">
+            <button
+              type="button"
+              aria-label="减少思考时间"
+              disabled={activeSec <= MIN_TURN_TIME_LIMIT_SEC}
+              onClick={() => step(-5)}
+              className={`w-6 h-6 rounded-[6px] inline-flex items-center justify-center text-[#d8ceb8] hover:bg-white/[0.08] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed ${MODAL_BUTTON_MOTION}`}
+            >
+              <Minus size={11.5} strokeWidth={2} absoluteStrokeWidth />
+            </button>
+            <span
+              aria-label="当前思考时间"
+              className="min-w-[44px] text-center font-display text-[12px] font-bold text-[#f2db99] tabular-nums"
+            >
+              {activeSec}秒
+            </span>
+            <button
+              type="button"
+              aria-label="增加思考时间"
+              disabled={activeSec >= MAX_TURN_TIME_LIMIT_SEC}
+              onClick={() => step(5)}
+              className={`w-6 h-6 rounded-[6px] inline-flex items-center justify-center text-[#d8ceb8] hover:bg-white/[0.08] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed ${MODAL_BUTTON_MOTION}`}
+            >
+              <Plus size={11.5} strokeWidth={2} absoluteStrokeWidth />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SetupModal() {
   const show = useGameStore((s) => s.showSetupModal);
   const setupModalTab = useGameStore((s) => s.setupModalTab);
@@ -265,6 +415,9 @@ export function SetupModal() {
   const currentWinningPoints = useGameStore((s) => s.game.winningPoints);
   const localPassHandoffEnabled = useGameStore(
     (s) => s.localPassHandoffEnabled,
+  );
+  const currentLocalTurnTimeLimitSec = useGameStore(
+    (s) => s.localTurnTimeLimitSec,
   );
 
   const connectionMode = useGameStore((s) => s.connectionMode);
@@ -297,11 +450,17 @@ export function SetupModal() {
   const [localWinningPoints, setLocalWinningPoints] = useState<number>(
     currentWinningPoints || WINNING_POINTS,
   );
+  const [localTurnTimeDraft, setLocalTurnTimeDraft] = useState<number | null>(
+    currentLocalTurnTimeLimitSec,
+  );
   const [passHandoffDraft, setPassHandoffDraft] = useState<boolean>(
     localPassHandoffEnabled,
   );
   const [onlineWinningPoints, setOnlineWinningPoints] =
     useState<number>(WINNING_POINTS);
+  const [onlineTurnTimeLimitSec, setOnlineTurnTimeLimitSec] = useState<
+    number | null
+  >(DEFAULT_TURN_TIME_LIMIT_SEC);
   const [activeTab, setActiveTab] = useState<'local' | 'online'>(setupModalTab);
   const [nickname, setNickname] = useState(() => pickRandomNickname());
   const [lobbySelfName, setLobbySelfName] = useState('');
@@ -321,8 +480,9 @@ export function SetupModal() {
     if (show) {
       setActiveTab(setupModalTab);
       setPassHandoffDraft(localPassHandoffEnabled);
+      setLocalTurnTimeDraft(currentLocalTurnTimeLimitSec);
     }
-  }, [show, setupModalTab, localPassHandoffEnabled]);
+  }, [show, setupModalTab, localPassHandoffEnabled, currentLocalTurnTimeLimitSec]);
 
   useEffect(() => {
     if (pendingInviteCode) {
@@ -437,6 +597,7 @@ export function SetupModal() {
     startNewGame(cleaned, {
       winningPoints: localWinningPoints,
       passHandoff: passHandoffDraft,
+      turnTimeLimitSec: localTurnTimeDraft,
     });
   };
 
@@ -547,6 +708,12 @@ export function SetupModal() {
             <WinningPointsSelector
               value={localWinningPoints}
               onChange={setLocalWinningPoints}
+            />
+
+            <TurnTimeSelector
+              value={localTurnTimeDraft}
+              onChange={setLocalTurnTimeDraft}
+              label="思考时间"
             />
           </div>
 
@@ -718,18 +885,29 @@ export function SetupModal() {
             </div>
           </div>
 
-          <div className="rounded-[10px] px-3 bg-black/22 border border-[#e6d5b2]/[0.10]">
+          <div className="rounded-[10px] px-3 bg-black/22 border border-[#e6d5b2]/[0.10] divide-y divide-[#e6d5b2]/[0.09]">
             <WinningPointsSelector
               value={onlineWinningPoints}
               onChange={setOnlineWinningPoints}
               label="房主胜分"
+            />
+            <TurnTimeSelector
+              value={onlineTurnTimeLimitSec}
+              onChange={setOnlineTurnTimeLimitSec}
+              label="思考时间"
             />
           </div>
 
           <button
             type="button"
             disabled={isConnecting}
-            onClick={() => createOnlineRoom(nickname, onlineWinningPoints)}
+            onClick={() =>
+              createOnlineRoom(
+                nickname,
+                onlineWinningPoints,
+                onlineTurnTimeLimitSec,
+              )
+            }
             style={{
               boxShadow:
                 'inset 0 1px 0 rgba(255, 250, 232, 0.5), 0 6px 18px rgba(0, 0, 0, 0.45)',
@@ -811,17 +989,35 @@ export function SetupModal() {
             </button>
           </div>
 
-          {/* Host-configurable Victory Target Score (synced live to all room players) */}
-          <div className="rounded-[10px] px-3 bg-black/25 border border-[#e6d5b2]/[0.12]">
+          {/* Host-configurable Victory Target Score & Thinking Timer (synced live to all room players) */}
+          <div className="rounded-[10px] px-3 bg-black/25 border border-[#e6d5b2]/[0.12] divide-y divide-[#e6d5b2]/[0.09]">
             <WinningPointsSelector
               value={room.winningPoints}
               onChange={
                 isHost && room.status === 'lobby'
-                  ? updateOnlineRoomSettings
+                  ? (next) => updateOnlineRoomSettings({ winningPoints: next })
                   : undefined
               }
               disabled={!isHost || room.status !== 'lobby'}
               label="胜利目标"
+              hint={
+                room.status === 'lobby'
+                  ? isHost
+                    ? '房主可调'
+                    : '房主设定'
+                  : '本局规则'
+              }
+            />
+            <TurnTimeSelector
+              value={room.turnTimeLimitSec}
+              onChange={
+                isHost && room.status === 'lobby'
+                  ? (next) =>
+                      updateOnlineRoomSettings({ turnTimeLimitSec: next })
+                  : undefined
+              }
+              disabled={!isHost || room.status !== 'lobby'}
+              label="思考时间"
               hint={
                 room.status === 'lobby'
                   ? isHost
